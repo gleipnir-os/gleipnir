@@ -1,0 +1,30 @@
+# Disk images and large artifacts
+*.img
+*.img.*
+*.iso
+*.raw
+*.raucb
+*.caibx
+*.castr/
+build/
+out/
+dist/
+
+# Keys and secrets
+*.key
+*.pem
+*.p12
+secrets/
+.env
+
+# OS / editor noise
+.DS_Store
+*.swp
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# GleipnirOS build outputs
+os/bridge/BOOTAA64.EFI
+tools/logs/

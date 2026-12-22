@@ -1,0 +1,26 @@
+#!/bin/bash
+# Keeps the ARMADA FAT in sync with what this GleipnirOS deployment ships in /usr/lib/gleipnir:
+#   EFI/BOOT/BOOTAA64.EFI   <- bridge (previous one kept as BOOTAA64.EFI.prev)
+#   EFI/gleipnir/dtbs/*.dtb <- GleipnirOS device trees (bridge v4 prefers them over Armada's /dtbs/qcom)
+# Writes only what is missing or different (tmp + sync + mv). Never touches an ESP that is not labelled ARMADA.
+set -eu
+ESP=/boot/efi; G=/usr/lib/gleipnir
+mountpoint -q "$ESP" || { echo "gleipnir-bridge-sync: $ESP not mounted"; exit 0; }
+LABEL=$(lsblk -no LABEL "$(findmnt -no SOURCE "$ESP")" 2>/dev/null || true)
+[ "$LABEL" = ARMADA ] || { echo "gleipnir-bridge-sync: $ESP is '$LABEL', not ARMADA; not touching it"; exit 0; }
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || true; }
+put() { # put SRC DST [keep-prev]
+  local src=$1 dst=$2 want have
+  want=$(sha "$src"); have=$(sha "$dst")
+  [ "$want" = "$have" ] && return 0
+  mkdir -p "$(dirname "$dst")"
+  [ -n "${3:-}" ] && [ -n "$have" ] && cp "$dst" "$dst.prev"   # keep the previous bridge for manual recovery
+  cp "$src" "$dst.gleipnir-tmp"; sync
+  mv -f "$dst.gleipnir-tmp" "$dst"; sync
+  echo "gleipnir-bridge-sync: updated ${dst#$ESP/} (${have:-missing} -> $want)"
+}
+[ -f "$G/BOOTAA64.EFI" ] && put "$G/BOOTAA64.EFI" "$ESP/EFI/BOOT/BOOTAA64.EFI" keep-prev
+for d in "$G"/dtbs/*.dtb; do
+  [ -f "$d" ] && put "$d" "$ESP/EFI/gleipnir/dtbs/$(basename "$d")"
+done
+exit 0

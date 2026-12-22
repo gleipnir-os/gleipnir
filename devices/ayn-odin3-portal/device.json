@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "device_id": "ayn-odin3-portal",
+  "display_name": "AYN Odin 3 Portal",
+  "unverified_fields": [],
+  "match": {
+    "soc_id": "706",
+    "machine": "CQ8725S",
+    "smbios_sys_vendor": "AYN Technologies Co., Ltd.",
+    "smbios_product_name": "Odin 3 Portal",
+    "input_devices": [
+      "AYN Odin3 Portal Gamepad"
+    ]
+  },
+  "ufs": {
+    "disk_by_path": "platform-1d84000.ufs-scsi-0:0:0:0",
+    "logical_sector_size": 4096,
+    "protected_partitions": [
+      "super",
+      "persist",
+      "metadata",
+      "misc"
+    ],
+    "userdata_label": "userdata",
+    "require_userdata_last_android": true,
+    "min_userdata_gib": 32,
+    "min_battery_pct": 50,
+    "require_ac_connected": true
+  },
+  "display": {
+    "connector": "DSI-1",
+    "orientation": "left",
+    "width": 1920,
+    "height": 1080,
+    "refresh_hz": 120
+  },
+  "verified": {
+    "date": "2026-12-15",
+    "method": "read-only survey on a retail unit (soc0, DMI, input names, /dev/disk/by-path, partition names, logical sector size)"
+  }
+}

@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""GleipnirOS trigger calibration (L2/R2), the two-step flow: release both + A, then hold both fully + A.
+
+Runs as the session user. Privileged steps go through pkexec to gleipnir-trigger-helper (polkit allows only that
+program, only for the user 'armada'; see 50-gleipnir-trigger-cal.rules). InputPlumber is always restored at the end (and by a watchdog).
+--first-boot: started by the game session until calibration is done once; B skips (defaults stay, Desktop shortcut later).
+"""
+import subprocess, sys, threading, time
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+HELPER = "/usr/libexec/gleipnir/gleipnir-trigger-helper"
+FIRST_BOOT = "--first-boot" in sys.argv
+
+
+def helper(*args):
+    out = subprocess.run(["pkexec", "--disable-internal-agent", HELPER, *args],
+                         capture_output=True, text=True, check=False)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or "helper failed").strip().splitlines()[-1])
+    return out.stdout.strip()
+
+
+class CalWin(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Trigger Calibration")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window { background-color: #0b0d12; }")
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_margin_start(120)
+        box.set_margin_end(120)
+        self.labels = [Gtk.Label() for _ in range(3)]
+        for lbl in self.labels:
+            lbl.set_justify(Gtk.Justification.CENTER)
+            lbl.set_line_wrap(True)
+            box.pack_start(lbl, False, False, 0)
+        self.add(box)
+        self.connect("realize", self.mark_overlay)
+        self.fullscreen()
+        self.show_all()
+        self.running = True
+        GLib.timeout_add(500, self.keep_front)
+        threading.Thread(target=self.flow, daemon=True).start()
+
+    def mark_overlay(self, *_):
+        # In the game session gamescope shows windows marked as Steam overlay on top of Steam.
+        try:
+            xid = str(self.get_window().get_xid())
+            subprocess.run(["xprop", "-id", xid, "-f", "STEAM_OVERLAY", "32c", "-set", "STEAM_OVERLAY", "1"],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        self.present()
+
+    def keep_front(self):
+        if self.running:
+            self.present()
+        return self.running
+
+    def say(self, title, msg, sub=""):
+        GLib.idle_add(self._say, title, msg, sub)
+
+    def _say(self, title, msg, sub):
+        t, m, s = self.labels
+        t.set_markup(f"<span size='34000' weight='bold' foreground='#7dd3fc'>{GLib.markup_escape_text(title)}</span>")
+        m.set_markup(f"<span size='26000' foreground='#ffffff'>{GLib.markup_escape_text(msg)}</span>")
+        s.set_markup(f"<span size='19000' foreground='#94a3b8'>{s_markup(sub)}</span>")
+
+    def step(self):
+        helper("prepare")
+        out = helper("wait-a")
+        if out == "CANCEL":
+            return None
+        return tuple(int(v) for v in out.split())
+
+    def flow(self):
+        skip = "B: skip, calibrate later from Desktop mode" if FIRST_BOOT else "B: cancel"
+        try:
+            self.say("Trigger Calibration (1/2)", "Release L2 and R2 completely\nand press A", skip)
+            rest = self.step()
+            if rest is None:
+                raise KeyboardInterrupt
+            note = skip
+            while True:
+                self.say("Trigger Calibration (2/2)",
+                         "Hold L2 and R2 all the way down\nand press A while holding them", note)
+                full = self.step()
+                if full is None:
+                    raise KeyboardInterrupt
+                if full[0] - rest[0] >= 500 and full[1] - rest[1] >= 500:
+                    break
+                note = f"Full press not detected (L2 {full[0]}, R2 {full[1]}). Try again."
+            l2 = full[0] - max(25, int((full[0] - rest[0]) * 0.04))
+            r2 = full[1] - max(25, int((full[1] - rest[1]) * 0.04))
+            helper("save", str(l2), str(r2))
+            self.say("Calibration complete", f"L2 full at {l2}    R2 full at {r2}", "Saved for future boots.")
+            time.sleep(2)
+        except KeyboardInterrupt:
+            if FIRST_BOOT:
+                try:
+                    helper("done")
+                except Exception:
+                    pass
+            self.say("Calibration skipped", "Current values were kept.",
+                     "Recalibrate any time: Desktop mode > Trigger Calibration.")
+            time.sleep(2.5)
+        except Exception as e:
+            self.say("Calibration error", str(e), "Restoring the controller...")
+            time.sleep(3)
+        finally:
+            try:
+                helper("restore")
+            except Exception:
+                pass
+            self.running = False
+            GLib.idle_add(Gtk.main_quit)
+
+
+def s_markup(text):
+    return GLib.markup_escape_text(text)
+
+
+win = CalWin()
+win.connect("destroy", Gtk.main_quit)
+Gtk.main()

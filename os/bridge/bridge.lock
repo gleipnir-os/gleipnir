@@ -1,0 +1,5 @@
+# Pinned UEFI bridge (standalone GRUB built from grub.cfg with Fedora 44 packages; the build is reproducible).
+# tools/build-os.sh fails when a fresh build differs from this sha256 (a Fedora GRUB update or a grub.cfg change),
+# so the bootloader on devices never changes by accident. To accept a new bridge on purpose:
+#   GLEIPNIR_BRIDGE_BUMP=1 tools/build-os.sh <version>   -> test it on a device -> update the line below in the same commit.
+sha256=faa7e23cd1d84f4d0b819c6540d2228be6884ab2ad80638a451ffe98c330070b

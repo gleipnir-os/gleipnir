@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "backend": "rsinput",
+  "trigger_left_max": 1200,
+  "trigger_left_deadzone": 15,
+  "trigger_right_max": 1100,
+  "trigger_right_deadzone": 15
+}

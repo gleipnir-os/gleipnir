@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Trigger Calibration
+Comment=Calibrate the L2/R2 triggers
+Exec=/usr/libexec/gleipnir/gleipnir-trigger-cal
+Icon=input-gaming
+Terminal=false
+Categories=Settings;HardwareSettings;

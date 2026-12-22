@@ -1,0 +1,46 @@
+# Gleipnir build VM (Lima, aarch64). Create it with LIMA_HOME on the external build disk,
+# never on the Mac's internal disk: limactl create --name=gleipnir tools/lima/gleipnir.yaml
+vmType: vz
+arch: aarch64
+cpus: 4
+memory: 8GiB           # room for podman builds and compression; use 6GiB on an 8 GB host
+disk: 20GiB            # system disk cap (sparse file: only used space is allocated)
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+mountType: virtiofs
+mounts:
+  - location: "~/gleipnir"
+    writable: true
+  - location: "/Volumes/Amarelo/imagens"
+    writable: true
+additionalDisks:
+  - name: work         # create first: limactl disk create work --size 120GiB --format raw; mounted at /mnt/lima-work
+    format: true
+    fsType: ext4
+containerd:
+  system: false
+  user: false
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eu
+      ln -sfn /mnt/lima-work /work
+      chown "{{.User}}" /mnt/lima-work || true
+      # podman keeps all images and temp files on /work, never on the 20 GiB system disk
+      mkdir -p /work/containers/storage /work/containers/rootless /work/tmp /etc/containers
+      chown "{{.User}}" /work/containers/rootless
+      chmod 1777 /work/tmp
+      cat > /etc/containers/storage.conf <<'CONF'
+      [storage]
+      driver = "overlay"
+      graphroot = "/work/containers/storage"
+      runroot = "/run/containers/storage"
+      rootless_storage_path = "/work/containers/rootless"
+      CONF
+      cat > /etc/containers/containers.conf <<'CONF'
+      [engine]
+      image_copy_tmp_dir = "/work/tmp"
+      CONF
+      grep -q '^TMPDIR=' /etc/environment || echo 'TMPDIR=/work/tmp' >> /etc/environment

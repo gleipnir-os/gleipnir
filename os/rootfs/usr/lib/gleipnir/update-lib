@@ -1,0 +1,25 @@
+#!/bin/bash
+# shellcheck disable=SC2034
+# (the ARMADA_* variables are read by the hooks that source this file)
+# GleipnirOS update hooks: Armada's update library, pointed at the GleipnirOS registry only.
+# Sourced by Armada's own armada-update / armada-select-branch (the build rewrites their 'source' line to this file).
+# Keeps Armada's logic (free-space reserve, Steam progress, channel picker) and narrows every target to our repository.
+# shellcheck source=/dev/null
+source /usr/lib/armada/update-lib
+
+ARMADA_CANONICAL_REGISTRY="ghcr.io/gleipnir-os/gleipnir-os"
+ARMADA_LEGACY_REGISTRY="ghcr.io/gleipnir-os/gleipnir-os"
+ARMADA_CHANNELS="stable testing"
+
+# Upstream falls back to its own registry when the booted image is not a registry ref. GleipnirOS never does:
+# an image that is not ghcr.io/gleipnir-os/gleipnir-os:<tag> gets no update target (armada-update then exits 7).
+eval "$(declare -f armada_update_target | sed '1s/^armada_update_target /armada_update_target_upstream /')"
+armada_update_target() {
+    local registry
+    registry="$(armada_registry_from_ref "$1")"
+    if [[ "$registry" != "$ARMADA_CANONICAL_REGISTRY" ]]; then
+        armada_update_log "booted image is not from $ARMADA_CANONICAL_REGISTRY; no update"
+        return 1
+    fi
+    armada_update_target_upstream "$@"
+}

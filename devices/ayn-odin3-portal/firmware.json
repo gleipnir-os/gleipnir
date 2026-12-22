@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "device_id": "ayn-odin3-portal",
+  "comment": "Where each firmware file the kernel asks for lives in the device's own Android partitions. Names only, no firmware. Mapped on a retail unit on 2026-12-15.",
+  "sources": {
+    "modem": {"partitions": ["modem_a", "modem_b"]},
+    "vendor": {"super": "super", "super_partitions": ["vendor_a", "vendor_b"]}
+  },
+  "files": [
+    {"from": "modem",  "path": "image/adsp.mdt",                        "op": "squash", "to": "qcom/sm8750/ayn/odin3portal/adsp.mbn"},
+    {"from": "modem",  "path": "image/adsp_dtb.mdt",                    "op": "squash", "to": "qcom/sm8750/ayn/odin3portal/adsp_dtb.mbn"},
+    {"from": "modem",  "path": "image/soccp.mbn",                                       "to": "qcom/sm8750/ayn/odin3portal/soccp.mbn"},
+    {"from": "vendor", "path": "firmware/aw883xx_acf.bin",                              "to": "qcom/sm8750/ayn/odin3portal/aw883xx_acf.bin"},
+    {"from": "vendor", "path": "firmware/adspr.jsn",                                    "to": "qcom/sm8750/ayn/odin3portal/adspr.jsn"},
+    {"from": "vendor", "path": "firmware/adsps.jsn",                                    "to": "qcom/sm8750/ayn/odin3portal/adsps.jsn"},
+    {"from": "vendor", "path": "firmware/adspua.jsn",                                   "to": "qcom/sm8750/ayn/odin3portal/adspua.jsn"},
+    {"from": "vendor", "path": "firmware/adspuo.jsn",                                   "to": "qcom/sm8750/ayn/odin3portal/adspuo.jsn"},
+    {"from": "vendor", "path": "firmware/gen80000_zap.mbn",                             "to": "qcom/sm8750/gen80000_zap.mbn"},
+    {"from": "modem",  "path": "image/peach/amss20.bin",                                "to": "ath12k/WCN7860/hw2.0/amss.bin"},
+    {"from": "modem",  "path": "image/peach/aux_ucode20.elf",                           "to": "ath12k/WCN7860/hw2.0/aux_ucode.bin"},
+    {"from": "modem",  "path": "image/peach/phy_ucode20.elf",                           "to": "ath12k/WCN7860/hw2.0/m3.bin"},
+    {"from": "modem",  "path": "image/peach/bdwlan.elf",                                "to": "ath12k/WCN7860/hw2.0/bdwlan.elf"},
+    {"from": "modem",  "path": "image/peach/regdb.bin",                                 "to": "ath12k/WCN7860/hw2.0/regdb.bin"},
+    {"from": "modem",  "path": "image/peach/qdss_trace_config_v2.cfg",                  "to": "ath12k/WCN7860/hw2.0/qdss.cfg"}
+  ],
+  "generated": [
+    {"op": "ath12k-board-2", "to": "ath12k/WCN7860/hw2.0/board-2.bin", "entries": [
+      {"ie": 0, "data": "ath12k/WCN7860/hw2.0/bdwlan.elf", "names": [
+        "bus=pci,vendor=17cb,device=110e,subsystem-vendor=17cb,subsystem-device=110e,qmi-chip-id=2,qmi-board-id=255",
+        "bus=pci,qmi-chip-id=0,qmi-board-id=255"]},
+      {"ie": 1, "data": "ath12k/WCN7860/hw2.0/regdb.bin", "names": [
+        "bus=pci,vendor=17cb,device=110e,subsystem-vendor=17cb,subsystem-device=110e,qmi-chip-id=2,qmi-board-id=255",
+        "bus=pci,qmi-chip-id=0,qmi-board-id=255"]}
+    ]}
+  ]
+}

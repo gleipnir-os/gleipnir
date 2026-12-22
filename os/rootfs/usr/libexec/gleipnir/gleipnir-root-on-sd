@@ -1,0 +1,10 @@
+#!/bin/bash
+# ExecCondition for bootc-generic-growpart: allow growing the root partition only when it lives on a microSD (mmcblk*).
+# Never on the internal UFS. Exit 0 = run, exit 1 = skip.
+src=$(findmnt -no SOURCE /sysroot 2>/dev/null || true)
+[ -n "$src" ] || src=$(findmnt -no SOURCE / 2>/dev/null || true)
+src=${src%%[*}
+pk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)
+case "$pk" in mmcblk*) exit 0 ;; esac
+echo "gleipnir: root on '${pk:-?}' (${src:-?}), not microSD: growpart skipped"
+exit 1

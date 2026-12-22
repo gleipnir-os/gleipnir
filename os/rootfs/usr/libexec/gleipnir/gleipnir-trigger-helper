@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""GleipnirOS trigger calibration: privileged half (run through pkexec, see 50-gleipnir-trigger-cal.rules).
+
+prepare      stop InputPlumber, open the raw trigger range, arm a 3-minute watchdog that restores everything
+wait-a       grab the gamepad, wait for A (prints "<L2> <R2>") or B (prints "CANCEL"); 120 s timeout
+save L R     write /etc/armada/input-calibration.json (trigger maxima), apply it, mark calibration done
+done         mark calibration done without changing values (first-boot skip)
+restore      re-apply the saved calibration, start InputPlumber, drop the watchdog (always called at the end)
+"""
+import fcntl, glob, json, os, select, struct, subprocess, sys, tempfile
+
+CONFIG = "/etc/armada/input-calibration.json"
+PARAMS = "/sys/module/rsinput/parameters"
+APPLY = "/usr/libexec/armada/apply-input-calibration"
+STATE = "/var/lib/gleipnir/triggers-calibrated"
+PAD = "AYN Odin3 Portal Gamepad"
+WATCHDOG = "gleipnir-trigger-cal-watchdog"
+EVIOCGRAB = 0x40044590
+BTN_SOUTH, BTN_EAST = 304, 305
+ABS_Z, ABS_RZ = 2, 5
+
+
+def run(*cmd):
+    return subprocess.run(list(cmd), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def pad_path():
+    for n in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            if open(n).read().strip() == PAD:
+                return "/dev/input/" + os.path.basename(os.path.dirname(os.path.dirname(n)))
+        except OSError:
+            pass
+    sys.exit("gamepad not found")
+
+
+def abs_value(f, axis):
+    return struct.unpack("6i", fcntl.ioctl(f, 0x80184540 + axis, b"\0" * 24))[0]
+
+
+def set_param(name, value):
+    with open(os.path.join(PARAMS, name), "w") as p:
+        p.write(str(value))
+
+
+def mark_done():
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    open(STATE, "w").write("1\n")
+
+
+def prepare():
+    run("systemctl", "stop", WATCHDOG + ".timer", WATCHDOG + ".service")
+    run("systemd-run", "--unit=" + WATCHDOG, "--on-active=180", "--timer-property=AccuracySec=1s",
+        "/usr/libexec/gleipnir/gleipnir-trigger-helper", "restore")
+    run("systemctl", "stop", "inputplumber")
+    for side in ("left", "right"):
+        for wide in (4095, 2047):
+            try:
+                set_param(f"trigger_{side}_max", wide)
+                break
+            except OSError:
+                continue
+        set_param(f"trigger_{side}_deadzone", 0)
+        set_param(f"trigger_{side}_antideadzone", 0)
+    set_param("update_params", 1)
+
+
+def wait_a():
+    with open(pad_path(), "rb", buffering=0) as f:
+        fcntl.ioctl(f, EVIOCGRAB, 1)
+        held = None
+        while True:
+            ready, _, _ = select.select([f], [], [], 120)
+            if not ready:
+                sys.exit("timeout")
+            ev = f.read(24)
+            if len(ev) < 24:
+                continue
+            _, _, typ, code, val = struct.unpack("llHHi", ev)
+            if typ != 1:
+                continue
+            if code == BTN_EAST and val == 1:
+                print("CANCEL", flush=True)
+                return
+            if code == BTN_SOUTH and val == 1:
+                held = (abs_value(f, ABS_Z), abs_value(f, ABS_RZ))
+            elif code == BTN_SOUTH and val == 0 and held:
+                print(f"{held[0]} {held[1]}", flush=True)
+                return
+
+
+def save(l2_max, r2_max):
+    l2_max, r2_max = int(l2_max), int(r2_max)
+    if not (300 <= l2_max <= 4095 and 300 <= r2_max <= 4095):
+        sys.exit("values out of range")
+    try:
+        cfg = json.load(open(CONFIG))
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.update({"version": 2, "backend": "rsinput", "trigger_left_max": l2_max, "trigger_left_deadzone": 15,
+                "trigger_right_max": r2_max, "trigger_right_deadzone": 15})
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG))
+    with os.fdopen(fd, "w") as out:
+        json.dump(cfg, out, indent=2)
+        out.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONFIG)
+    mark_done()
+
+
+def restore():
+    run(APPLY)
+    run("systemctl", "start", "inputplumber")
+    run("systemctl", "stop", WATCHDOG + ".timer", WATCHDOG + ".service")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "prepare":
+        prepare()
+    elif cmd == "wait-a":
+        wait_a()
+    elif cmd == "save" and len(sys.argv) == 4:
+        save(sys.argv[2], sys.argv[3])
+    elif cmd == "done":
+        mark_done()
+    elif cmd == "restore":
+        restore()
+    else:
+        sys.exit("usage: gleipnir-trigger-helper prepare|wait-a|save L R|done|restore")

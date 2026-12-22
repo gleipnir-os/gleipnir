@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck grub-common python3-yaml
+
+      - name: Shell scripts
+        run: |
+          files="tools/*.sh os/rootfs/usr/libexec/gleipnir/gleipnir-bridge-sync os/rootfs/usr/libexec/gleipnir/gleipnir-root-on-sd os/rootfs/usr/lib/gleipnir/update-lib"
+          for f in $files; do bash -n "$f"; done
+          shellcheck -S warning $files
+
+      - name: Python, JSON, YAML
+        run: |
+          python3 -m py_compile os/dtb/patch-usbss.py os/splash/png2asp.py os/splash/make-art.py os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-cal os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-helper
+          python3 -m json.tool os/rootfs/usr/share/factory/etc/armada/input-calibration.json >/dev/null
+          python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1]))' tools/lima/gleipnir.yaml
+
+      - name: Bridge GRUB config
+        run: grub-script-check os/bridge/grub.cfg
+
+      - name: Repository hygiene
+        run: |
+          set -eu
+          # The base image must be pinned by digest.
+          grep -Eq '^ARG BASE=[^ ]+@sha256:[0-9a-f]{64}$' os/Containerfile
+          # No bootloader or disk images in git.
+          if git ls-files | grep -Ei '\.(elf|efi|img|mbn|bin)$'; then echo "binary image tracked"; exit 1; fi
+          # No internal work-script numbers outside CI itself.
+          pat='\bgo-[0-9]{2,3}\b'
+          if git ls-files | grep -v '^\.github/' | xargs grep -nE "$pat"; then echo "internal script number found"; exit 1; fi

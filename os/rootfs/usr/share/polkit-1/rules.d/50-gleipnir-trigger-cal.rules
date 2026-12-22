@@ -1,0 +1,10 @@
+// GleipnirOS trigger calibration: the device user may run exactly this helper as root, without a password.
+// Same pattern as Armada's own 50-armada-tools.rules (user check only: the first-boot calibrator runs from the
+// systemd user manager, which has no seat, so subject.local/active would be false there). Nothing else is granted.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/libexec/gleipnir/gleipnir-trigger-helper" &&
+        subject.user == "armada") {
+        return polkit.Result.YES;
+    }
+});
