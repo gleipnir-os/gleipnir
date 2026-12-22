@@ -23,3 +23,14 @@ armada_update_target() {
     fi
     armada_update_target_upstream "$@"
 }
+
+# Steam's "System Update Channel" picker speaks Valve's tokens; Armada maps Stable (rel) -> stable, Preview -> testing,
+# and Beta (beta) -> a "beta" channel we do not publish, which left a device on Beta with no updates.
+# Valve ships its SteamOS beta to both Beta and Preview, so Beta follows our testing channel too.
+eval "$(declare -f armada_token_to_channel | sed '1s/^armada_token_to_channel /armada_token_to_channel_upstream /')"
+armada_token_to_channel() {
+    case "$1" in
+        beta) echo testing ;;
+        *) armada_token_to_channel_upstream "$1" ;;
+    esac
+}

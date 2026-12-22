@@ -84,15 +84,15 @@ COPY --from=dtb /splashout/splash.asp /usr/share/armada/splash/splash.asp
 # module list must come out the same.
 RUN set -eux; K=7.2.6; I=/usr/lib/modules/$K/initramfs.img; \
     chmod 0644 /usr/share/armada/splash/splash.asp; \
-    sed -i 's/Preparing Armada/Starting GleipnirOS/' /usr/lib/dracut/modules.d/91armada-splash/armada-splash-initrd.service; \
-    grep -q 'Starting GleipnirOS' /usr/lib/dracut/modules.d/91armada-splash/armada-splash-initrd.service; \
+    sed -i 's/Preparing Armada/Starting GleipnirOS - based on Armada/' /usr/lib/dracut/modules.d/91armada-splash/armada-splash-initrd.service; \
+    grep -q 'Starting GleipnirOS - based on Armada' /usr/lib/dracut/modules.d/91armada-splash/armada-splash-initrd.service; \
     args=$(lsinitrd "$I" | sed -n 's/^Arguments: *//p'); test -n "$args"; echo "dracut args: $args"; \
     lsinitrd "$I" | sed -n '/^dracut modules:/,/^=*$/p' > /tmp/mods.old; old=$(stat -c %s "$I"); \
     eval "set -- $args"; dracut "$@" "$I"; \
     lsinitrd "$I" | sed -n '/^dracut modules:/,/^=*$/p' > /tmp/mods.new; diff /tmp/mods.old /tmp/mods.new; \
     new=$(stat -c %s "$I"); test $((new * 10)) -gt $((old * 8)); test $((new * 10)) -lt $((old * 12)); \
     test "$(lsinitrd -f usr/share/armada/splash/splash.asp "$I" | sha256sum | cut -d' ' -f1)" = "$(sha256sum /usr/share/armada/splash/splash.asp | cut -d' ' -f1)"; \
-    lsinitrd -f usr/lib/systemd/system/armada-splash-initrd.service "$I" | grep -q 'Starting GleipnirOS'; \
+    lsinitrd -f usr/lib/systemd/system/armada-splash-initrd.service "$I" | grep -q 'Starting GleipnirOS - based on Armada'; \
     chmod 0600 "$I"; rm -f /tmp/mods.old /tmp/mods.new
 # Audio: the UCM2 profile is looked up by the card long name built from SMBIOS (UEFI ABL).
 RUN set -eux; C=/usr/share/alsa/ucm2/conf.d/sm8750; test -f /usr/share/alsa/ucm2/AYN/Odin3Portal/AYN-Odin3Portal.conf; \
@@ -106,7 +106,7 @@ RUN set -eux; \
     python3 -c 'import json; json.load(open("/usr/share/factory/etc/armada/input-calibration.json"))'
 RUN set -eux; \
     f=/usr/lib/os-release; \
-    test -n "${GLEIPNIR_VERSION}"; sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"GleipnirOS ${GLEIPNIR_VERSION} (Armada 20261109)\"/" $f; \
+    test -n "${GLEIPNIR_VERSION}"; sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"GleipnirOS (Armada 20261109) ${GLEIPNIR_VERSION}\"/" $f; \
     sed -i '/^VARIANT=/d;/^VARIANT_ID=/d' $f; \
     printf 'VARIANT="GleipnirOS"\nVARIANT_ID=gleipnir\n' >> $f
 # Final checks.
@@ -122,7 +122,10 @@ RUN set -eux; \
     test "$(grep -c 'bootc switch' /usr/libexec/armada/armada-update)" = 1; \
     bash -c 'source /usr/lib/gleipnir/update-lib && test "$ARMADA_CANONICAL_REGISTRY" = ghcr.io/gleipnir-os/gleipnir-os && declare -F armada_update_target_upstream >/dev/null || exit 1; \
         for r in "ostree-unverified-registry:ghcr.io/armada-os/armada:stable" "ostree-unverified-registry:192.168.0.1:5051/gleipnir-os:x" ""; do \
-            if armada_update_target "$r" >/dev/null 2>&1; then echo "GLEIPNIR: update target accepted for [$r]"; exit 1; fi; done'; \
+            if armada_update_target "$r" >/dev/null 2>&1; then echo "GLEIPNIR: update target accepted for [$r]"; exit 1; fi; done; \
+        for t in rel stable; do test "$(armada_token_to_channel $t)" = stable || exit 1; done; \
+        for t in beta preview main; do test "$(armada_token_to_channel $t)" = testing || exit 1; done; \
+        ! armada_token_to_channel bogus >/dev/null && test "$(armada_channel_to_token testing)" = preview && test "$(armada_channel_to_token stable)" = rel'; \
     test -L /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants/gleipnir-trigger-cal.service; \
     python3 -m py_compile /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper; find /usr/libexec/gleipnir -name __pycache__ -exec rm -rf {} +; \
     grep -q '"/usr/libexec/gleipnir/gleipnir-trigger-helper"' /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules; \
@@ -136,7 +139,7 @@ RUN set -eux; \
     if grep -rIls --exclude=abl-version --exclude=armada-control -E 'armada-abl-(update|finalize)|by-partlabel/(abl|xbl)|by-name/(abl|xbl)' /usr/lib/systemd /usr/libexec /usr/bin /usr/sbin /etc/systemd; then echo 'GLEIPNIR: something still references the ABL updater or ABL/XBL partitions'; exit 1; fi; \
     test -x /usr/libexec/gleipnir/gleipnir-bridge-sync; \
     test "$(head -c 4 /usr/share/armada/splash/splash.asp)" = ASP1; \
-    systemctl cat armada-splash-early.service | grep -q 'Starting GleipnirOS'; \
+    systemctl cat armada-splash-early.service | grep -q 'Starting GleipnirOS - based on Armada'; \
     echo "$BRIDGE_SHA  /usr/lib/gleipnir/BOOTAA64.EFI" | sha256sum -c -; \
     if command -v bootc >/dev/null; then bootc container lint || echo "GLEIPNIR-LINT-WARN: bootc container lint failed (see above)"; fi
 LABEL org.opencontainers.image.title="GleipnirOS" \

@@ -50,12 +50,12 @@ sudo podman build --arch arm64 --build-arg BRIDGE_SHA="$BSHA" --build-arg GLEIPN
 echo "-- release gates"
 I="localhost/gleipnir-os:$VERSION"
 r() { sudo podman run --rm "$I" "$@" </dev/null; }
-r grep -q "GleipnirOS $VERSION " /usr/lib/os-release
+r grep -qx "PRETTY_NAME=\"GleipnirOS (Armada 20261109) $VERSION\"" /usr/lib/os-release
 r sha256sum /usr/lib/gleipnir/BOOTAA64.EFI | grep -q "^$BSHA "
 r test -f /usr/lib/gleipnir/dtbs/cq8725s-ayn-odin3portal.dtb
 r test -L /usr/share/alsa/ucm2/conf.d/sm8750/AYNTechnologiesCo.Ltd.-Odin3Portal.conf
 r sh -c 'test "$(head -c 4 /usr/share/armada/splash/splash.asp)" = ASP1'
-r sh -c 'lsinitrd -f usr/lib/systemd/system/armada-splash-initrd.service /usr/lib/modules/*/initramfs.img | grep -q "Starting GleipnirOS"'
+r sh -c 'lsinitrd -f usr/lib/systemd/system/armada-splash-initrd.service /usr/lib/modules/*/initramfs.img | grep -q "Starting GleipnirOS - based on Armada"'
 r sh -c 'test -z "$(find / -xdev -iname "*abl*.elf" 2>/dev/null)"'
 sudo podman images "localhost/gleipnir-os"
 echo "GATES-OK"

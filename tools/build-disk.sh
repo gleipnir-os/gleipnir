@@ -111,7 +111,8 @@ dropdb
 md=$("${P[@]}" run --rm -v "$M/root/ostree/repo:/repo:ro" "$REF" ostree --repo=/repo show "$commit" --print-metadata-key=ostree.manifest-digest </dev/null | tr -d "'")
 echo "deployed manifest digest: $md"
 [ "$md" = "$DIGEST" ] || [ "$md" = "$LOCAL" ] || fail "deployed digest $md is neither $DIGEST (registry) nor $LOCAL (local)"
-sudo grep -q "GleipnirOS $VERSION " "$U/lib/os-release" || fail "os-release"
+pn=$(sudo grep "^PRETTY_NAME=\"GleipnirOS " "$U/lib/os-release" || true)   # 1.4.1 and 1.4.2+ name formats
+grep -qwF -- "$VERSION" <<<"$pn" || fail "os-release: $pn"
 [ "$(sudo head -c 4 "$U/share/armada/splash/splash.asp")" = ASP1 ] || fail "splash"
 sudo test ! -e "$M/root/ostree/deploy/default/var/lib/gleipnir/triggers-calibrated" || fail "calibration marker present"
 sudo umount "$M/esp" "$M/boot" "$M/root"
