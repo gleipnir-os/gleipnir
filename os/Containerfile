@@ -20,7 +20,7 @@ COPY splash/ /splash/
 # executables 0755. Without this a user-run program under a 0700 directory fails with 'Permission denied'.
 COPY rootfs/ /rootfs/
 RUN set -eux; find /rootfs -type d -exec chmod 0755 {} +; find /rootfs -type f -exec chmod 0644 {} +; \
-    chmod 0755 /rootfs/usr/libexec/gleipnir/* /rootfs/usr/share/applications/gleipnir-trigger-calibration.desktop; \
+    chmod 0755 /rootfs/usr/libexec/gleipnir/* /rootfs/usr/bin/gleipnir-install /rootfs/usr/share/applications/gleipnir-trigger-calibration.desktop; \
     chown -R -h root:root /rootfs
 RUN set -eux; mkdir -p /splashout; python3 /splash/png2asp.py /splash/gleipnir-splash.png /splashout/splash.asp; \
     test "$(head -c 4 /splashout/splash.asp)" = ASP1
@@ -129,7 +129,7 @@ RUN set -eux; \
     test -L /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants/gleipnir-trigger-cal.service; \
     python3 -m py_compile /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper; find /usr/libexec/gleipnir -name __pycache__ -exec rm -rf {} +; \
     grep -q '"/usr/libexec/gleipnir/gleipnir-trigger-helper"' /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules; \
-    for f in /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/share/applications/gleipnir-trigger-calibration.desktop; do setpriv --reuid=65534 --regid=65534 --clear-groups test -x "$f"; done; \
+    for f in /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/bin/gleipnir-install /usr/share/applications/gleipnir-trigger-calibration.desktop; do setpriv --reuid=65534 --regid=65534 --clear-groups test -x "$f"; done; \
     for f in /usr/lib/systemd/user/gleipnir-trigger-cal.service /usr/share/user-tmpfiles.d/gleipnir.conf /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules /usr/lib/gleipnir/update-lib; do setpriv --reuid=65534 --regid=65534 --clear-groups test -r "$f"; done; \
     bad=$(find /usr/libexec/gleipnir /usr/lib/gleipnir /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants /usr/share/user-tmpfiles.d \( -type d ! -perm -o=rx \) -o \( -type f ! -perm -o=r \)); \
     if [ -n "$bad" ]; then echo "$bad"; echo 'GLEIPNIR: files or dirs of our layer not readable by users'; exit 1; fi; \

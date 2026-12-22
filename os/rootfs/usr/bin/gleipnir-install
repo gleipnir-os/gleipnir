@@ -1,0 +1,199 @@
+#!/bin/bash
+# gleipnir-install: put GleipnirOS on the internal storage (UFS) of an Odin 3 Portal, next to Android, and undo it.
+# Runs as root on GleipnirOS booted from a microSD card. Never writes the bootloader, other UFS LUNs or Android's
+# system partitions (1-16): only the GPT of /dev/sda from partition 17 on, and the new partitions 18-20.
+# Spec: docs/spec/installer-ufs.md. Phases (run one at a time; each prints PHASE-OK at the end):
+#   check                               read-only: device, layout, tools, network
+#   plan      --android-gib N           read-only: dry run of the new partition table
+#             N = Android's total share of the disk, system partitions included (suggested 32, 64 or 128;
+#             any whole number from 32 works). GleipnirOS starts exactly at N GiB from the start of the disk.
+#   partition --android-gib N --confirm INSTALL   shrink userdata (erases Android data), create 18-20
+#   format                              new filesystems on 18-20 (fresh UUIDs)
+#   deploy                              bootc install to-filesystem from ghcr.io/gleipnir-os/gleipnir-os:stable
+#   finalize                            ESP: bridge, device trees, boot entries; mount units
+#   verify                              read-only checks of the internal install
+#   restore-android --confirm RESTORE   remove 18-20 and give the whole disk back to userdata
+set -uo pipefail
+IMAGE=ghcr.io/gleipnir-os/gleipnir-os:stable
+DISK=/dev/sda
+SS=4096
+USERDATA_TYPE=1b81e7e6-f50d-419b-a739-2aeef8da3335
+MIN_ANDROID_GIB=32
+WORK=/run/gleipnir-install
+TARGET=$WORK/target
+BACKUP_DIR=/var/lib/gleipnir/gpt-backup
+G=/usr/lib/gleipnir
+KARGS=(--karg rw --karg console=tty0 --karg console=ttyS0)   # as the card image (bootc adds root=, rootflags=)
+
+say()  { echo "gleipnir-install: $*"; }
+stop() { echo "STOPPED (nothing written in this phase): $*" >&2; exit 1; }
+fail() { echo "FAILED: $*" >&2; exit 2; }
+digests() { sha256sum /dev/disk/by-partlabel/{abl,xbl,xbl_config}_{a,b} 2>/dev/null | awk '{print substr($1,1,12)}' | sort -u | tr '\n' ' '; }
+part() { readlink -f "/dev/disk/by-partlabel/$1" 2>/dev/null; }
+exists() { grep -q '^Partition name:' <<<"$(sgdisk -i "$1" "$DISK" 2>/dev/null)"; }  # exists <n>
+field() { sgdisk -i "$1" "$DISK" 2>/dev/null | sed -n "s/^$2: *//p" | head -1; }  # field <n> <label>
+gib_to_sectors() { echo $(( $1 * 1024 * 1024 * 1024 / SS )); }
+
+[ "$(id -u)" = 0 ] || stop "run as root"
+PHASE="${1:-}"; shift || true
+ANDROID_GIB=""; CONFIRM=""
+while [ $# -gt 0 ]; do case "$1" in
+  --android-gib) ANDROID_GIB="${2:-}"; shift 2 ;;
+  --confirm) CONFIRM="${2:-}"; shift 2 ;;
+  *) stop "unknown option $1" ;;
+esac; done
+
+common_checks() {
+  local root model
+  root=$(findmnt -no SOURCE /sysroot 2>/dev/null || findmnt -no SOURCE /)
+  case "$root" in /dev/mmcblk*) ;; *) stop "not running from the microSD card (root: $root)";; esac
+  model=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+  [ "$model" = "Odin 3 Portal" ] || stop "unsupported device: '$model'"
+  [ -b "$DISK" ] || stop "$DISK not found"
+  [ "$(blockdev --getss "$DISK")" = "$SS" ] || stop "$DISK sector size is not $SS"
+  [ "$(sgdisk -i 17 "$DISK" | sed -n 's/^Partition name: //p' | tr -d "'")" = userdata ] || stop "partition 17 is not userdata"
+  [ "$(field 17 'Partition GUID code' | awk '{print tolower($1)}')" = "$USERDATA_TYPE" ] || stop "partition 17 has an unexpected type"
+  local n; for n in $(seq 1 16); do exists "$n" || stop "partition $n missing"; done
+  local m; m=$(findmnt -rno SOURCE | grep -E "^$DISK" | grep -vE "^$DISK(18|19|20)(\[|$)" || true)
+  [ -z "$m" ] || stop "Android partitions are mounted: $m"
+}
+layout() {  # prints factory | gleipnir | other
+  local last end17
+  last=$(sgdisk -p "$DISK" | sed -n 's/.*last usable sector is \([0-9]*\).*/\1/p')
+  end17=$(field 17 'Last sector' | awk '{print $1}')
+  if [ "$end17" = "$last" ] && ! exists 18; then echo factory
+  elif [ "$(part gleipnir_esp)" = "${DISK}18" ] && [ "$(part gleipnir_boot)" = "${DISK}19" ] && [ "$(part gleipnir_root)" = "${DISK}20" ] \
+       && ! exists 21; then echo gleipnir
+  else echo other; fi
+}
+plan_args() {  # sets SGARGS for shrink + create
+  [[ "$ANDROID_GIB" =~ ^[0-9]+$ ]] || stop "--android-gib N is required"
+  [ "$ANDROID_GIB" -ge "$MIN_ANDROID_GIB" ] || stop "Android needs at least $MIN_ANDROID_GIB GiB"
+  local start17 last guid17 end17 free userdata
+  start17=$(field 17 'First sector' | awk '{print $1}')
+  last=$(sgdisk -p "$DISK" | sed -n 's/.*last usable sector is \([0-9]*\).*/\1/p')
+  guid17=$(field 17 'Partition unique GUID')
+  end17=$(( $(gib_to_sectors "$ANDROID_GIB") - 1 ))   # Android (1-17) ends exactly at N GiB from the disk start
+  userdata=$(( (end17 - start17 + 1) * SS / 1024 / 1024 / 1024 ))
+  [ "$userdata" -ge 16 ] || stop "userdata would be only $userdata GiB (needs 16)"
+  free=$(( (last - end17) * SS / 1024 / 1024 / 1024 ))
+  [ "$free" -ge 24 ] || stop "only $free GiB would be left for GleipnirOS (needs 24)"
+  SGARGS=(-d 17 -n "17:$start17:$end17" -t "17:$USERDATA_TYPE" -c 17:userdata -u "17:$guid17"
+          -n 18:0:+512M -t 18:ef00 -c 18:gleipnir_esp
+          -n 19:0:+1G   -t 19:8300 -c 19:gleipnir_boot
+          -n 20:0:0     -t 20:8305 -c 20:gleipnir_root)
+  say "Android: ${ANDROID_GIB} GiB in total (system + ${userdata} GiB userdata); GleipnirOS: ~${free} GiB"
+}
+mount_target() {
+  mkdir -p "$TARGET"
+  mountpoint -q "$TARGET" || mount -o subvol=root "$(part gleipnir_root)" "$TARGET" || fail "mount root"
+  mkdir -p "$TARGET/boot"; mountpoint -q "$TARGET/boot" || mount "$(part gleipnir_boot)" "$TARGET/boot" || fail "mount boot"
+  mkdir -p "$TARGET/boot/efi"; mountpoint -q "$TARGET/boot/efi" || mount "$(part gleipnir_esp)" "$TARGET/boot/efi" || fail "mount esp"
+}
+umount_target() { umount "$TARGET/boot/efi" "$TARGET/boot" "$TARGET" 2>/dev/null || true; }
+nothing_mounted() { [ -z "$(findmnt -rno SOURCE | grep -E "^$DISK" || true)" ] || stop "partitions on $DISK are still mounted"; }
+
+case "$PHASE" in
+check)
+  common_checks
+  say "bootloader digests: $(digests)"
+  say "layout: $(layout)"
+  for t in sgdisk partprobe mkfs.vfat mkfs.ext4 mkfs.btrfs btrfs podman bootc skopeo fatlabel; do
+    command -v "$t" >/dev/null && say "tool $t: ok" || say "tool $t: MISSING"; done
+  say "image: $(skopeo inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.image.version"}}' "docker://$IMAGE" 2>&1 | tail -1)"
+  say "card free: $(df -h --output=avail /var | tail -1)"
+  sgdisk -p "$DISK" | tail -6
+  echo PHASE-OK ;;
+plan)
+  common_checks; [ "$(layout)" = factory ] || stop "the internal storage is not in the factory layout"
+  plan_args
+  sgdisk -P "${SGARGS[@]}" -p "$DISK" | tail -8
+  echo PHASE-OK ;;
+partition)
+  common_checks; [ "$(layout)" = factory ] || stop "the internal storage is not in the factory layout"
+  [ "$CONFIRM" = INSTALL ] || stop "add --confirm INSTALL (this erases Android's data)"
+  plan_args
+  D1=$(digests)
+  sgdisk -P "${SGARGS[@]}" "$DISK" >/dev/null || stop "dry run failed"
+  mkdir -p "$BACKUP_DIR"; B="$BACKUP_DIR/sda-gpt-before-install-$(date +%Y%m%d-%H%M%S).sgdisk"
+  sgdisk -b "$B" "$DISK" >/dev/null && [ -s "$B" ] || stop "GPT backup failed"
+  sync; say "GPT backup: $B $(sha256sum "$B" | cut -c1-64)"
+  sgdisk "${SGARGS[@]}" "$DISK" || fail "sgdisk returned $?"
+  sync; partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true; udevadm settle
+  sgdisk -v "$DISK" | tail -2; sgdisk -p "$DISK" | tail -6
+  [ "$(layout)" = gleipnir ] || fail "the new layout is not as planned (backup: $B)"
+  [ "$(digests)" = "$D1" ] || fail "bootloader digests changed"
+  echo PHASE-OK ;;
+format)
+  common_checks; [ "$(layout)" = gleipnir ] || stop "partitions 18-20 are not ours"
+  umount_target; nothing_mounted
+  mkfs.vfat -F 32 -n ARMADA "$(part gleipnir_esp)" || fail "mkfs.vfat"
+  mkfs.ext4 -F -q -L boot "$(part gleipnir_boot)" || fail "mkfs.ext4"
+  mkfs.btrfs -f -q -L root "$(part gleipnir_root)" || fail "mkfs.btrfs"
+  mkdir -p "$WORK/b"; mount "$(part gleipnir_root)" "$WORK/b" || fail "mount new root"
+  btrfs subvolume create "$WORK/b/root" >/dev/null || { umount "$WORK/b"; fail "btrfs subvolume create"; }
+  umount "$WORK/b" || fail "umount new root"
+  blkid "$(part gleipnir_esp)" "$(part gleipnir_boot)" "$(part gleipnir_root)"
+  echo PHASE-OK ;;
+deploy)
+  common_checks; [ "$(layout)" = gleipnir ] || stop "partitions 18-20 are not ours"
+  mount_target
+  [ -z "$(find "$TARGET" -mindepth 1 -maxdepth 1 ! -name boot -print -quit)" ] || stop "the target root is not empty (run format first)"
+  podman pull "$IMAGE" || fail "podman pull"
+  RU=$(blkid -s UUID -o value "$(part gleipnir_root)"); BU=$(blkid -s UUID -o value "$(part gleipnir_boot)")
+  [ -n "$RU" ] && [ -n "$BU" ] || fail "missing filesystem UUIDs (run format)"
+  podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+    -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$TARGET:/target" \
+    "$IMAGE" bootc install to-filesystem --target-imgref "$IMAGE" "${KARGS[@]}" \
+      --root-mount-spec "UUID=$RU" --boot-mount-spec "UUID=$BU" /target || fail "bootc install"
+  echo PHASE-OK ;;
+finalize)
+  common_checks; mount_target
+  mapfile -t deps < <(find "$TARGET/ostree/deploy/default/deploy" -mindepth 1 -maxdepth 1 -type d)
+  [ "${#deps[@]}" -eq 1 ] || fail "expected one deployment, found ${#deps[@]}"
+  DEP=${deps[0]}; U="$DEP/usr"
+  rm -rf "$TARGET/boot/efi/EFI"
+  env ESP="$TARGET/boot/efi" BOOTROOT="$TARGET/boot" SYSROOT="$TARGET" ARGS_FILE="$U/lib/armada/bootimg-args" \
+    "$U/libexec/armada/armada-efi-update" || fail "armada-efi-update"
+  mkdir -p "$TARGET/boot/efi/EFI/BOOT" "$TARGET/boot/efi/EFI/gleipnir/dtbs"
+  cp "$U/lib/gleipnir/BOOTAA64.EFI" "$TARGET/boot/efi/EFI/BOOT/BOOTAA64.EFI" || fail "copy bridge"
+  cp "$U"/lib/gleipnir/dtbs/*.dtb "$TARGET/boot/efi/EFI/gleipnir/dtbs/" || fail "copy device trees"
+  EU=$(blkid -s UUID -o value "$(part gleipnir_esp)"); [ -n "$EU" ] || fail "missing ESP UUID"
+  E="$DEP/etc/systemd/system"; mkdir -p "$E/local-fs.target.wants"
+  printf '[Unit]\nDefaultDependencies=yes\n[Mount]\nWhat=/dev/disk/by-uuid/%s\nWhere=/boot/efi\nType=vfat\nOptions=umask=0077,shortname=winnt\n[Install]\nWantedBy=local-fs.target\n' "$EU" > "$E/boot-efi.mount"
+  ln -sf ../boot-efi.mount "$E/local-fs.target.wants/boot-efi.mount"
+  mkdir -p "$TARGET/boot/efi/gleipnir"; cp "$BACKUP_DIR"/sda-gpt-before-install-*.sgdisk "$TARGET/boot/efi/gleipnir/" 2>/dev/null || true
+  sync; echo PHASE-OK ;;
+verify)
+  common_checks; mount_target; ok=1
+  E="$TARGET/boot/efi"
+  [ "$(blkid -s LABEL -o value "$(part gleipnir_esp)")" = ARMADA ] || { say "ESP label"; ok=0; }
+  [ "$(sha256sum "$E/EFI/BOOT/BOOTAA64.EFI" | cut -c1-64)" = "$(sha256sum "$G/BOOTAA64.EFI" | cut -c1-64)" ] || say "note: bridge differs from the running card's (expected if versions differ)"
+  bad=$(find "$E" \( -iname KERNEL -o -iname '*abl*' -o -iname '*.elf' -o -iname '*.mbn' -o -iname openabl \) -print)
+  [ -z "$bad" ] || { say "flashing material on the ESP: $bad"; ok=0; }
+  n=$(find "$E/loader/entries" -name '*.conf' | wc -l); [ "$n" -ge 1 ] || { say "no boot entries"; ok=0; }
+  grep -aq 'qcom,usbss' "$E"/EFI/gleipnir/dtbs/cq8725s-ayn-odin3portal.dtb || { say "DTB without qcom,usbss"; ok=0; }
+  grep -h '^container-image-reference=' "$TARGET"/ostree/deploy/default/deploy/*.origin
+  grep -h '^PRETTY_NAME=' "$TARGET"/ostree/deploy/default/deploy/*/usr/lib/os-release
+  grep -h '^options' "$E"/loader/entries/*.conf | head -1
+  cat "$TARGET"/ostree/deploy/default/deploy/*/etc/fstab 2>/dev/null
+  say "bootloader digests: $(digests)"
+  umount_target
+  [ "$ok" = 1 ] && echo INSTALL-OK && echo PHASE-OK || fail "verify found problems" ;;
+restore-android)
+  common_checks; [ "$(layout)" = gleipnir ] || stop "the internal storage does not have our layout"
+  [ "$CONFIRM" = RESTORE ] || stop "add --confirm RESTORE (this removes GleipnirOS from the internal storage)"
+  umount_target; nothing_mounted; D1=$(digests)
+  start17=$(field 17 'First sector' | awk '{print $1}'); guid17=$(field 17 'Partition unique GUID')
+  mkdir -p "$BACKUP_DIR"; B="$BACKUP_DIR/sda-gpt-before-restore-$(date +%Y%m%d-%H%M%S).sgdisk"
+  sgdisk -b "$B" "$DISK" >/dev/null && [ -s "$B" ] || stop "GPT backup failed"
+  ARGS=(-d 20 -d 19 -d 18 -d 17 -n "17:$start17:0" -t "17:$USERDATA_TYPE" -c 17:userdata -u "17:$guid17")
+  sgdisk -P "${ARGS[@]}" "$DISK" >/dev/null || stop "dry run failed"
+  sgdisk "${ARGS[@]}" "$DISK" || fail "sgdisk returned $?"
+  sync; partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true; udevadm settle
+  [ "$(layout)" = factory ] || fail "the layout is not back to factory (backup: $B)"
+  [ "$(digests)" = "$D1" ] || fail "bootloader digests changed"
+  say "done. Boot Android and use Factory data reset to format the whole userdata."
+  echo PHASE-OK ;;
+*) sed -n '2,15p' "$0"; exit 1 ;;
+esac

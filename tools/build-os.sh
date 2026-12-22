@@ -30,7 +30,7 @@ sudo podman run --rm --arch arm64 -v "$WORK/bridge:/b:z" registry.fedoraproject.
   set -e; dnf -q -y install grub2-efi-aa64-modules grub2-tools-extra >/dev/null 2>&1
   echo "bridge grub: $(rpm -q grub2-efi-aa64-modules)"
   grub2-mkstandalone -O arm64-efi -o /b/BOOTAA64.EFI \
-    --modules="part_msdos part_gpt fat search search_label blscfg fdt smbios normal configfile echo test halt reboot linux true gzio efi_gop all_video" \
+    --modules="part_msdos part_gpt fat search search_label regexp blscfg fdt smbios normal configfile echo test halt reboot linux true gzio efi_gop all_video" \
     "boot/grub/grub.cfg=/b/grub.cfg"' </dev/null
 BSHA=$(sha256sum bridge/BOOTAA64.EFI | cut -d' ' -f1); echo "bridge sha256: $BSHA"
 # Every bridge we build is kept in a cache on the VM disk, by sha256, so the pinned one survives Fedora updates.
