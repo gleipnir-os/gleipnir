@@ -1,0 +1,5 @@
+# bootc-image-builder settings for the microSD image (same as Armada's disk_config/disk.toml).
+[[customizations.filesystem]]
+mountpoint = "/"
+# Room for one staged update before the root grows to the card on first boot (bootc-generic-growpart).
+minsize = "10 GiB"

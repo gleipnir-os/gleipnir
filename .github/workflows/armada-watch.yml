@@ -1,0 +1,82 @@
+name: armada-watch
+
+# Weekly check for a new Armada OS release. Read-only: it never builds, pushes or touches a registry.
+# When the published Armada image differs from the BASE pinned in os/Containerfile, it opens one issue
+# (labelled "upstream") with the steps to adopt it. Closed issues count too, so a skipped release is not reopened.
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: armada-watch
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ghcr.io/armada-os/armada
+  UPSTREAM_TAG: stable
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install skopeo
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          skopeo --version
+
+      - name: Compare upstream with the pinned BASE
+        id: cmp
+        run: |
+          set -euo pipefail
+          base=$(sed -n 's/^ARG BASE=.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' os/Containerfile)
+          [[ "$base" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::BASE digest not found in os/Containerfile"; exit 1; }
+          tmp=$(mktemp)
+          skopeo inspect --raw "docker://${UPSTREAM}:${UPSTREAM_TAG}" > "$tmp"   # hash the exact bytes
+          index="sha256:$(sha256sum "$tmp" | cut -c1-64)"
+          arm64=$(jq -r '[.manifests[]? | select(.platform.architecture=="arm64") | .digest][0] // empty' "$tmp")
+          version=$(skopeo --override-arch arm64 inspect --format '{{index .Labels "org.opencontainers.image.version"}}' \
+                    "docker://${UPSTREAM}:${UPSTREAM_TAG}" || true)
+          echo "base=$base index=$index arm64=${arm64:-none} version=${version:-unknown}"
+          if [[ "$base" == "$index" || "$base" == "$arm64" ]]; then
+            echo "Up to date."; echo "new=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          new="${arm64:-$index}"
+          { echo "base=$base"; echo "new=$new"; echo "version=${version:-unknown}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue (once per upstream digest)
+        if: steps.cmp.outputs.new != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.cmp.outputs.base }}
+          NEW: ${{ steps.cmp.outputs.new }}
+          VERSION: ${{ steps.cmp.outputs.version }}
+        run: |
+          set -euo pipefail
+          short="${NEW#sha256:}"; short="${short:0:12}"
+          gh label create upstream --color 0E8A16 --description "New Armada OS release to review" --force
+          if gh issue list --state all --label upstream --search "${short} in:title" --json number --jq 'length' | grep -qv '^0$'; then
+            echo "An issue for ${short} already exists."; exit 0
+          fi
+          gh issue create --label upstream \
+            --title "Armada ${VERSION} available (${short})" \
+            --body "$(printf '%s\n' \
+              "A new Armada OS image was published as \`${UPSTREAM}:${UPSTREAM_TAG}\`." \
+              "" \
+              "- pinned BASE: \`${BASE}\`" \
+              "- upstream (arm64): \`${NEW}\`" \
+              "- version label: \`${VERSION}\`" \
+              "" \
+              "To adopt it:" \
+              "1. Set \`ARG BASE\` in \`os/Containerfile\` to the new digest." \
+              "2. Build. The fail-fast checks show what changed upstream; review and adapt our layer." \
+              "3. Publish to \`testing\` and test on a device." \
+              "4. Promote to \`stable\`." \
+              "" \
+              "Devices are not affected until a new GleipnirOS image is published. Close this issue to skip this release.")"
