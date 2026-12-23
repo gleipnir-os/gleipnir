@@ -16,6 +16,9 @@
 #   verify                              read-only checks of the internal install (from the card, or booted from it)
 #   restore-android                     remove 18-20, whole disk back to userdata (ERASES GleipnirOS on the internal
 #                                       storage AND Android data); asks twice on the terminal
+# --gui --confirm1 W --confirm2 W       for the graphical installer: no terminal; the two confirmation words are
+#                                       given as arguments (checked exactly like the terminal ones); progress is
+#                                       printed once a second as "PROGRESS written=<B> downloaded=<B> elapsed=<s>"
 set -uo pipefail
 IMAGE=ghcr.io/gleipnir-os/gleipnir-os:stable
 DISK=/dev/sda
@@ -38,11 +41,22 @@ field() { sgdisk -i "$1" "$DISK" 2>/dev/null | sed -n "s/^$2: *//p" | head -1; }
 gib_to_sectors() { echo $(( $1 * 1024 * 1024 * 1024 / SS )); }
 
 [ "$(id -u)" = 0 ] || stop "run as root"
+# Writing phases run under a sleep/idle inhibitor: a device that suspends mid-install drops the session (seen in
+# testing). Root may always take it; the inhibitor ends with the phase.
+case "${1:-}" in partition|format|deploy|finalize|restore-android)
+  if [ -z "${GLEIPNIR_INHIBITED:-}" ] && command -v systemd-inhibit >/dev/null; then
+    GLEIPNIR_INHIBITED=1 exec systemd-inhibit --what=sleep:idle --who=gleipnir-install --why="Installing GleipnirOS" \
+      --mode=block "$0" "$@"
+  fi ;;
+esac
 PHASE="${1:-}"; shift || true
-ANDROID_GIB=""; OFFLINE=0
+ANDROID_GIB=""; OFFLINE=0; GUI=0; C1=""; C2=""
 while [ $# -gt 0 ]; do case "$1" in
   --android-gib) ANDROID_GIB="${2:-}"; shift 2 ;;
   --offline) OFFLINE=1; shift ;;
+  --gui) GUI=1; shift ;;
+  --confirm1) C1="${2:-}"; shift 2 ;;
+  --confirm2) C2="${2:-}"; shift 2 ;;
   *) stop "unknown option $1" ;;
 esac; done
 
@@ -95,16 +109,23 @@ mount_target() {
   mkdir -p "$TARGET/boot/efi"; mountpoint -q "$TARGET/boot/efi" || mount "$(part gleipnir_esp)" "$TARGET/boot/efi" || fail "mount esp"
 }
 umount_target() { umount "$TARGET/boot/efi" "$TARGET/boot" "$TARGET" 2>/dev/null || true; }
-confirm() {  # confirm <word>: the user must type <word> on the terminal
+confirm() {  # confirm <word> <1|2>: the user must type <word> on the terminal (or the GUI passes it)
   local ans
+  if [ "$GUI" = 1 ]; then
+    if [ "$2" = 1 ]; then ans=$C1; else ans=$C2; fi
+    [ "$ans" = "$1" ] || stop "cancelled (confirmation $2 does not match)"
+    say "confirmation $2 given in the graphical installer"; return 0
+  fi
   [ -r /dev/tty ] || stop "this phase needs a terminal to confirm"
   while read -r -t 0.1 -n 10000 _ < /dev/tty 2>/dev/null; do :; done   # drop keys typed during the pause
   printf '\n  Type %s and press Enter to continue (anything else cancels): ' "$1" > /dev/tty
   read -r ans < /dev/tty || stop "no answer"
   [ "$ans" = "$1" ] || stop "cancelled"
 }
-warn_box() {  # big warning, then a pause the user cannot skip
-  local line; printf '\n' > /dev/tty
+warn_box() {  # big warning, then a pause the user cannot skip (the GUI shows its own warnings and pauses)
+  local line
+  if [ "$GUI" = 1 ]; then for line in "$@"; do [ -n "$line" ] && say "warning: $line"; done; return 0; fi
+  printf '\n' > /dev/tty
   printf '  ######################################################################\n' > /dev/tty
   for line in "$@"; do printf '  #  %-66s#\n' "$line" > /dev/tty; done
   printf '  ######################################################################\n' > /dev/tty
@@ -143,12 +164,12 @@ partition)
            "are deleted. The microSD card is not touched." \
            "On its next start Android formats its data, or opens" \
            "recovery: choose 'Wipe data/factory reset' there."
-  confirm INSTALL
+  confirm INSTALL 1
   warn_box "LAST CHECK" "" \
            "Android total: ${ANDROID_GIB} GiB (system + ${USERDATA_GIB} GiB for data)" \
            "GleipnirOS:    ~${FREE_GIB} GiB on the internal storage" \
            "Android data:  ERASED"
-  confirm "ERASE ANDROID DATA"
+  confirm "ERASE ANDROID DATA" 2
   D1=$(digests)
   sgdisk -P "${SGARGS[@]}" "$DISK" >/dev/null || stop "dry run failed"
   mkdir -p "$BACKUP_DIR"; B="$BACKUP_DIR/sda-gpt-before-install-$(date +%Y%m%d-%H%M%S).sgdisk"
@@ -177,28 +198,38 @@ deploy)
   common_checks; [ "$(layout)" = gleipnir ] || stop "partitions 18-20 are not ours"
   mount_target
   [ -z "$(find "$TARGET" -mindepth 1 -maxdepth 1 ! -name boot -print -quit)" ] || stop "the target root is not empty (run format first)"
+  RU=$(blkid -s UUID -o value "$(part gleipnir_root)"); BU=$(blkid -s UUID -o value "$(part gleipnir_boot)")
+  [ -n "$RU" ] && [ -n "$BU" ] || fail "missing filesystem UUIDs (run format)"
+  rx() { local f t=0; for f in /sys/class/net/*/statistics/rx_bytes; do case "$f" in */lo/*) continue;; esac
+         t=$(( t + $(cat "$f" 2>/dev/null || echo 0) )); done; echo "$t"; }
+  base=$(df -B1 --output=used "$TARGET" | tail -1); cbase=$(df -B1 --output=used /var | tail -1); rx0=$(rx); t0=$(date +%s)
+  ( while sleep 1; do  # bytes written to the internal storage, bytes downloaded, elapsed time (from the download on)
+      used=$(( $(df -B1 --output=used "$TARGET" | tail -1) - base )); got=$(( $(rx) - rx0 )); el=$(( $(date +%s) - t0 ))
+      card=$(( $(df -B1 --output=used /var | tail -1) - cbase ))  # the image unpacked on the card before the copy
+      [ "$used" -lt 0 ] && used=0; [ "$got" -lt 0 ] && got=0; [ "$card" -lt 0 ] && card=0
+      if [ "$GUI" = 1 ]; then echo "PROGRESS written=$used downloaded=$got elapsed=$el card=$card"
+      elif [ $((el % 5)) = 0 ]; then
+        printf '\rgleipnir-install: installing... %s GB written, %s GB downloaded, %s GB on the card, %dm%02ds   ' \
+          "$(awk "BEGIN{printf \"%.1f\", $used/1e9}")" "$(awk "BEGIN{printf \"%.1f\", $got/1e9}")" \
+          "$(awk "BEGIN{printf \"%.1f\", $card/1e9}")" $((el/60)) $((el%60))
+      fi
+    done ) & ticker=$!
+  trap 'kill "$ticker" 2>/dev/null || true' EXIT
   # Default: $IMAGE from the registry, so the install carries the registry digest and updates see it as current.
   # --offline: the system running on the card is exported to local container storage (bootc image copy-to-storage)
   # and installed from there; the export gets a new digest, so the first update downloads the same version again.
   # Either way the installed system follows $IMAGE for updates.
-  if [ "$OFFLINE" = 0 ]; then SRC=$IMAGE; podman pull "$IMAGE" || fail "podman pull (no network? try --offline)"
+  # (Installing straight from the registry with the card's own bootc was tried and does not work: bootc then reads the
+  # card's ostree repository as the source and refuses it because it holds more than one commit.)
+  if [ "$OFFLINE" = 0 ]; then SRC=$IMAGE
+    if [ "$GUI" = 1 ]; then podman pull -q "$IMAGE" || fail "podman pull (no network? try --offline)"  # the GUI counts bytes
+    else podman pull "$IMAGE" || fail "podman pull (no network? try --offline)"; fi
   else SRC=localhost/gleipnir-install:source
     grep -q 'ghcr.io/gleipnir-os/gleipnir-os' <<<"$(bootc status 2>/dev/null)" || stop "the card is not running a GleipnirOS image (run without --offline)"
     say "copying the system running on the card to local storage..."
     bootc image copy-to-storage --target "$SRC" || fail "bootc image copy-to-storage"
   fi
   say "source: $SRC $(podman image inspect --format '{{.Digest}}' "$SRC")"
-  RU=$(blkid -s UUID -o value "$(part gleipnir_root)"); BU=$(blkid -s UUID -o value "$(part gleipnir_boot)")
-  [ -n "$RU" ] && [ -n "$BU" ] || fail "missing filesystem UUIDs (run format)"
-  rx() { local f t=0; for f in /sys/class/net/*/statistics/rx_bytes; do case "$f" in */lo/*) continue;; esac
-         t=$(( t + $(cat "$f" 2>/dev/null || echo 0) )); done; echo "$t"; }
-  base=$(df -B1 --output=used "$TARGET" | tail -1); rx0=$(rx); t0=$(date +%s)
-  ( while sleep 5; do  # one progress line: GB written to the internal storage, GB downloaded, elapsed time
-      used=$(( $(df -B1 --output=used "$TARGET" | tail -1) - base )); got=$(( $(rx) - rx0 )); el=$(( $(date +%s) - t0 ))
-      printf '\rgleipnir-install: installing... %s GB written, %s GB downloaded, %dm%02ds   ' \
-        "$(awk "BEGIN{printf \"%.1f\", $used/1e9}")" "$(awk "BEGIN{printf \"%.1f\", $got/1e9}")" $((el/60)) $((el%60))
-    done ) & ticker=$!
-  trap 'kill "$ticker" 2>/dev/null || true' EXIT
   podman run --rm --privileged --pid=host --net=host --security-opt label=type:unconfined_t \
     -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$TARGET:/target" \
     "$SRC" bootc install to-filesystem --source-imgref "containers-storage:$SRC" --target-imgref "$IMAGE" "${KARGS[@]}" \
@@ -228,6 +259,13 @@ finalize)
   ln -sf ../boot-efi.mount "$E/local-fs.target.wants/boot-efi.mount" || fail "enable boot-efi.mount"
   grep -q "$EU" "$E/boot-efi.mount" || fail "boot-efi.mount check"
   mkdir -p "$TARGET/boot/efi/gleipnir"; cp "$BACKUP_DIR"/sda-gpt-before-install-*.sgdisk "$TARGET/boot/efi/gleipnir/" 2>/dev/null || true
+  # Carry the card's trigger calibration over, so the internal install does not ask again on its first boot.
+  if [ -f /var/lib/gleipnir/triggers-calibrated ] && [ -f /etc/armada/input-calibration.json ]; then
+    install -D -m 0644 /etc/armada/input-calibration.json "$DEP/etc/armada/input-calibration.json" || fail "copy calibration"
+    install -D -m 0644 /var/lib/gleipnir/triggers-calibrated "$TARGET/ostree/deploy/default/var/lib/gleipnir/triggers-calibrated" \
+      || fail "copy calibration marker"
+    say "trigger calibration copied from the card"
+  else say "no trigger calibration on the card: the internal install will ask on its first boot"; fi
   sync; echo PHASE-OK ;;
 verify)
   ok=1
@@ -265,9 +303,9 @@ restore-android)
            "photos and downloads. The microSD card is not touched." \
            "On its next start Android formats its data, or opens" \
            "recovery: choose 'Wipe data/factory reset' there."
-  confirm RESTORE
+  confirm RESTORE 1
   warn_box "LAST CHECK" "" "GleipnirOS (internal): ERASED" "Android data:          ERASED" "Android total:         the whole disk"
-  confirm "ERASE ANDROID DATA"
+  confirm "ERASE ANDROID DATA" 2
   D1=$(digests)
   start17=$(field 17 'First sector' | awk '{print $1}'); guid17=$(field 17 'Partition unique GUID')
   mkdir -p "$BACKUP_DIR"; B="$BACKUP_DIR/sda-gpt-before-restore-$(date +%Y%m%d-%H%M%S).sgdisk"

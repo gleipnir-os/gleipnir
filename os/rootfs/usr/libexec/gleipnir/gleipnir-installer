@@ -1,0 +1,823 @@
+#!/usr/bin/python3
+"""GleipnirOS Installer: the graphical front-end of /usr/bin/gleipnir-install (spec: docs/spec/installer-gui.md).
+
+Never writes the disk itself: every step is a gleipnir-install phase run through pkexec (polkit allows only that
+program and the gamepad helper, only for the user 'armada'; see 50-gleipnir-install.rules). Driven by the controller:
+while the window is open, gleipnir-installer-pad (root) stops InputPlumber and streams the physical gamepad to us, so
+Steam behind the window gets no input; InputPlumber comes back when we close, even after a crash. The two
+confirmations are button sequences drawn at random.
+
+--first-boot: started by the game session after the trigger calibration; quits silently unless running from the
+microSD card on an Odin 3 Portal whose internal storage is in the factory layout.
+"""
+import datetime, os, random, re, subprocess, sys, threading, time
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CLI = "/usr/bin/gleipnir-install"
+SMOKE = os.environ.get("GLEIPNIR_SMOKE") == "1"  # on-device smoke test: no phase is run, each one just "succeeds"
+
+
+def debug(msg):  # smoke test only: what the window receives and does, in the installer log folder
+    if not SMOKE:
+        return
+    try:
+        os.makedirs(os.path.expanduser("~/.local/state/gleipnir"), exist_ok=True)
+        with open(os.path.expanduser("~/.local/state/gleipnir/installer-debug.log"), "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+FIRST_BOOT = "--first-boot" in sys.argv
+STATE = os.path.expanduser("~/.local/state/gleipnir")
+DECLINED = os.path.join(STATE, "installer-declined")
+REQUESTED = os.path.join(STATE, "installer-requested")  # set from Desktop mode: open the installer in Game Mode
+# Desktop mode (Plasma) has no gamepad: started there, the installer only offers to open itself in Game Mode.
+IN_DESKTOP = "--desktop" in sys.argv or (not FIRST_BOOT and "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", ""))
+DISK = "sda"
+STEP_GIB = 32  # Android's share moves in steps of 32 GB: at least 32 for Android, at least 32 for GleipnirOS
+MIN_ANDROID, MIN_GLEIPNIR = 32, 32
+INSTALL_PHASES = [("partition", "Partition"), ("format", "Format"), ("deploy", "Install GleipnirOS"),
+                  ("finalize", "Finalize"), ("verify", "Verify")]
+RESTORE_PHASES = [("restore-android", "Restore Android")]
+
+# ---------------------------------------------------------------- device state (read-only, no root needed)
+
+def sh(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        return ""
+
+
+def booted_root():
+    return sh("findmnt", "-no", "SOURCE", "/sysroot") or sh("findmnt", "-no", "SOURCE", "/")
+
+
+def from_card():
+    return booted_root().startswith("/dev/mmcblk")
+
+
+def model_ok():
+    try:
+        return open("/sys/class/dmi/id/product_name").read().strip() == "Odin 3 Portal"
+    except OSError:
+        return False
+
+
+def layout():
+    labels = sh("lsblk", "-rno", "PARTLABEL", "/dev/" + DISK).split()
+    if "gleipnir_esp" in labels:
+        return "gleipnir"
+    if os.path.exists(f"/sys/block/{DISK}/{DISK}18"):
+        return "other"
+    return "factory" if "userdata" in labels else "other"
+
+
+def gib(path):
+    try:
+        return int(open(path).read()) * 512 / 2**30
+    except (OSError, ValueError):
+        return 0.0
+
+
+def disk_gib():
+    return gib(f"/sys/block/{DISK}/size")
+
+
+def system_gib():  # Android system partitions: everything before userdata (#17)
+    return gib(f"/sys/block/{DISK}/{DISK}17/start")
+
+def steam_ready():
+    """Steam's first setup is done (an account signed in) and the network is up (the install downloads the image)."""
+    try:
+        users = open(os.path.expanduser("~/.local/share/Steam/config/loginusers.vdf")).read()
+    except OSError:
+        return False
+    if "AccountName" not in users:
+        return False
+    return sh("nmcli", "-t", "-f", "STATE", "general") == "connected"
+
+# ---------------------------------------------------------------- controller
+
+# In Game Mode InputPlumber hands the controller to Steam as an emulated Steam Deck, so the installer cannot just grab
+# a virtual gamepad. Like the trigger calibrator, a small root helper stops InputPlumber, grabs the physical gamepad
+# and streams its buttons to us; it starts InputPlumber again as soon as we close (its stdin closes with us).
+PAD_HELPER = "/usr/libexec/gleipnir/gleipnir-installer-pad"
+PAD_CMD = os.environ.get("GLEIPNIR_PAD_CMD", f"pkexec --disable-internal-agent {PAD_HELPER}").split()
+NAMES = {"A": "A", "B": "B", "X": "X", "Y": "Y", "LB": "LB", "RB": "RB", "LT": "LT", "RT": "RT",
+         "UP": "D-pad Up", "DOWN": "D-pad Down", "LEFT": "D-pad Left", "RIGHT": "D-pad Right"}
+
+
+class Pad(threading.Thread):
+    def __init__(self, emit):
+        super().__init__(daemon=True)
+        self.emit, self.proc = emit, None
+        self.found = False   # True while the helper holds the gamepad
+        self.status = "starting the controller helper"
+
+    def note(self, msg):
+        self.status = msg
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(os.path.join(STATE, "installer-pad.log"), "a") as f:
+                f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+        except OSError:
+            pass
+
+    def run(self):
+        try:
+            self.proc = subprocess.Popen(PAD_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError as e:
+            self.note(f"helper not started: {e}")
+            return
+        for line in self.proc.stdout:
+            line = line.strip()
+            debug(f"pad line: {line!r}")
+            if line == "READY":
+                self.found = True
+                self.note("helper ready: InputPlumber stopped, physical gamepad grabbed")
+            elif line.startswith("ERROR"):
+                self.note(line)
+            else:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] in ("0", "1"):
+                    self.emit(parts[0], parts[1] == "1")
+        self.found = False
+        self.note(f"helper ended (exit {self.proc.wait()})")
+        debug("pad stream closed")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()  # the helper restores InputPlumber and exits
+                self.proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.terminate()
+
+# ---------------------------------------------------------------- confirmation sequences
+
+PRESS = ["A", "X", "Y", "UP", "DOWN", "LEFT", "RIGHT"]
+HOLD = ["LT", "RT", "LB", "RB"]
+
+
+def make_sequence(n=6):
+    combos = set(random.sample(range(1, n), 2))
+    steps, last = [], None
+    for i in range(n):
+        while True:
+            step = (random.choice(HOLD) if i in combos else None, random.choice(PRESS))
+            if step != last:
+                break
+        steps.append(step)
+        last = step
+    return steps
+
+
+def step_text(step):
+    hold, press = step
+    return f"hold {NAMES[hold]} + {NAMES[press]}" if hold else NAMES[press]
+
+# ---------------------------------------------------------------- window
+
+CSS = b"""
+* { font-family: "Futura", "URW Gothic", "Century Gothic", "Nunito", "Cantarell", sans-serif; }
+window { background-color: #2b2118; }
+.card { background-color: #f3ead7; border-radius: 30px; border: 4px solid #2b2118; padding: 0 0 34px 0; }
+.inner { padding: 10px 48px 0 48px; }
+.kicker { font-size: 15px; letter-spacing: 4px; color: #8a6a4a; }
+.title { font-size: 36px; font-weight: 700; color: #2b2118; }
+.text { font-size: 21px; color: #3a2c20; }
+.small { font-size: 16px; color: #7a5c40; }
+.danger { font-size: 25px; font-weight: 700; color: #ffffff; background-color: #c63d12; border-radius: 14px;
+          padding: 8px 18px; }
+.big { font-size: 30px; font-weight: 700; color: #2b2118; }
+.step { font-size: 21px; color: #3a2c20; padding: 4px 16px; border-radius: 999px; border: 2px solid transparent; }
+.step.done { color: #ffffff; background-color: #5a8f7b; }
+.step.next { color: #2b2118; background-color: #f5b638; border-color: #2b2118; }
+button { font-size: 21px; font-weight: 700; color: #2b2118; background-image: none; background-color: #fffaf0;
+         border-radius: 999px; padding: 12px 30px; border: 3px solid #2b2118; box-shadow: none; }
+button.primary { background-color: #e0541f; color: #ffffff; }
+button.warn { background-color: #c63d12; color: #ffffff; }
+button:focus, button.sel { background-color: #f5b638; color: #2b2118; border-width: 5px; }
+button:hover { background-color: #fde3a7; }
+textview, textview text { font-family: monospace; font-size: 13px; color: #2b2118; background-color: #fffaf0; }
+"""
+
+
+def label(text, cls="text", markup=False, wrap=True):
+    lbl = Gtk.Label()
+    lbl.set_markup(text) if markup else lbl.set_text(text)
+    lbl.set_line_wrap(wrap)
+    lbl.set_justify(Gtk.Justification.CENTER)
+    lbl.set_max_width_chars(70)
+    lbl.get_style_context().add_class(cls)
+    return lbl
+
+
+def button(text, cb, cls=None):
+    b = Gtk.Button(label=text)
+    b.set_can_focus(True)
+    if cls:
+        b.get_style_context().add_class(cls)
+    b.connect("clicked", lambda *_: cb())
+    return b
+
+
+def mb(n):
+    return f"{n / 1e6:,.0f} MB"
+
+
+class Installer(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="GleipnirOS Installer")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.get_style_context().add_class("card")
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.CENTER)
+        stripes = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0, homogeneous=True)
+        for colour in ("#e0541f", "#f08a24", "#f5b638", "#5a8f7b"):  # the space-age stripes
+            block = Gtk.Label()
+            block.set_size_request(-1, 16)
+            css_b = Gtk.CssProvider()
+            css_b.load_from_data(f"label {{ background-color: {colour}; }}".encode())
+            block.get_style_context().add_provider(css_b, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            stripes.pack_start(block, True, True, 0)
+        for side in ("top", "start", "end"):
+            getattr(stripes, f"set_margin_{side}")(26)
+        outer.pack_start(stripes, False, False, 0)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self.card.get_style_context().add_class("inner")
+        outer.pack_start(self.card, False, False, 0)
+        self.add(outer)
+        self.on_back = None
+        self.seq = None  # active confirmation sequence state
+        self.busy = False
+        self.android = 32
+        self.mode = None  # "install" | "restore"
+        self.connect("realize", self.mark_overlay)
+        self.connect("key-press-event", self.on_key)
+        self.fullscreen()
+        if IN_DESKTOP:
+            self.desktop_screen()
+            self.show_all()
+            return
+        # Game Mode: the gamepad may appear a few seconds after the session starts. Wait for it (up to 45 s) before
+        # showing anything; at first boot give up silently, so the first-boot setup is never blocked.
+        self.pad = Pad(lambda name, down: GLib.idle_add(self.on_pad, name, down))
+        self.waited = 0
+        self.last_input = time.time()
+        if FIRST_BOOT:  # never on top of Steam's own first setup: wait until Steam is signed in and online
+            self.setup_wait = 0
+            GLib.timeout_add(5000, self.wait_setup)
+        else:
+            self.pad.start()
+            GLib.timeout_add(500, self.wait_pad)
+
+    def wait_setup(self):
+        if steam_ready():
+            self.pad.start()
+            GLib.timeout_add(500, self.wait_pad)
+            return False
+        self.setup_wait += 5
+        if self.setup_wait >= 1800:  # not set up within 30 minutes: ask again on the next boot
+            self.quit()
+            return False
+        return True
+
+    def wait_pad(self):
+        helper_gone = self.pad.proc is not None and self.pad.proc.poll() is not None
+        if helper_gone and not self.pad.found and FIRST_BOOT:
+            self.quit()
+            return False
+        if helper_gone and not self.pad.found:
+            self.waited = 45
+        if self.pad.found:
+            self.welcome()
+            self.show_all()
+            GLib.timeout_add(1000, self.watchdog)
+            return False
+        self.waited += 0.5
+        if self.waited >= 45:
+            if FIRST_BOOT:
+                self.quit()
+            else:
+                self.show_all()
+                self.closing("Controller not found",
+                             "The installer needs the controller and could not take it (" + self.pad.status + ").")
+            return False
+        return True
+
+    def closing(self, title, text, seconds=20):
+        lbl = label("", "small")
+        self.screen(title, [label(text), lbl])
+        def tick(n):
+            if n <= 0:
+                self.quit()
+                return False
+            lbl.set_text(f"Closing in {n} s. Start the installer again from Game Mode.")
+            GLib.timeout_add(1000, tick, n - 1)
+            return False
+        tick(seconds)
+
+    def watchdog(self):  # never leave a dead window over Steam: lost controller or 10 idle minutes close it
+        if self.busy:
+            return True
+        if not self.pad.found:
+            self.closing("Controller lost", "The installer lost the controller (" + self.pad.status + ").")
+            return False
+        if time.time() - self.last_input > 600:
+            self.quit()
+            return False
+        return True
+
+    def desktop_screen(self):
+        self.screen("GleipnirOS Installer", [
+            label("The installer runs in Game Mode, with the controller."),
+            label("Open in Game Mode switches to Game Mode and shows the installer there.", "small"),
+            self.row(button("Close", self.quit), button("Open in Game Mode", self.open_in_game_mode, "primary"))],
+            self.quit)
+
+    def open_in_game_mode(self):
+        os.makedirs(STATE, exist_ok=True)
+        open(REQUESTED, "w").write("requested\n")
+        subprocess.Popen(["steamos-session-select", "gamescope"])
+        self.quit()
+
+    # -- plumbing
+    def mark_overlay(self, *_):
+        try:  # in the game session gamescope shows windows marked as Steam overlay on top of Steam
+            xid = str(self.get_window().get_xid())
+            subprocess.run(["xprop", "-id", xid, "-f", "STEAM_OVERLAY", "32c", "-set", "STEAM_OVERLAY", "1"],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        self.present()
+
+    def screen(self, title, widgets, back=None):
+        debug(f"screen: {title}")
+        self.seq = None
+        for child in self.card.get_children():
+            self.card.remove(child)
+        self.card.pack_start(label("MISSION CONTROL  ·  GLEIPNIROS", "kicker"), False, False, 0)
+        self.card.pack_start(label(title, "title"), False, False, 0)
+        for w in widgets:
+            self.card.pack_start(w, False, False, 0)
+        if back and not any(isinstance(w, Gtk.Label) and w.get_text().startswith("B:") for w in widgets):
+            self.card.pack_start(label("B: back", "small"), False, False, 0)  # B is reserved for back/cancel
+        self.on_back = back
+        self.card.show_all()
+        GLib.idle_add(self.focus_first)
+
+    def row(self, *buttons):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        box.set_halign(Gtk.Align.CENTER)
+        for b in buttons:
+            box.pack_start(b, False, False, 0)
+        return box
+
+    def column(self, *buttons):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_halign(Gtk.Align.CENTER)
+        for b in buttons:
+            box.pack_start(b, False, False, 0)
+        return box
+
+    def focus_first(self):
+        def first(w):
+            if isinstance(w, Gtk.Button):
+                return w
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    r = first(c)
+                    if r:
+                        return r
+            return None
+        b = first(self.card)
+        if b:
+            self.select(b)
+        return False
+
+    def select(self, b):
+        # Under gamescope the window is never "active", so GTK neither moves focus with the arrows nor draws its
+        # focus style (seen on the device). We keep the selection ourselves and draw it with the "sel" class.
+        for other in self.buttons():
+            other.get_style_context().remove_class("sel")
+        b.get_style_context().add_class("sel")
+        b.grab_focus()
+
+    def on_key(self, _w, ev):
+        keys = {Gdk.KEY_Up: "UP", Gdk.KEY_Down: "DOWN", Gdk.KEY_Left: "LEFT", Gdk.KEY_Right: "RIGHT",
+                Gdk.KEY_Return: "A", Gdk.KEY_Escape: "B"}
+        if ev.keyval == Gdk.KEY_Escape and self.seq is not None:
+            self.seq["back"]()
+            return True
+        if ev.keyval in keys and self.seq is None:
+            self.on_pad(keys[ev.keyval], True)
+            return True
+        return False
+
+    def on_pad(self, name, down):
+        self.last_input = time.time()
+        f = self.get_focus()
+        debug(f"on_pad {name} {int(down)} seq={self.seq is not None} busy={self.busy} active={self.is_active()} "
+              f"focus={f.get_label() if isinstance(f, Gtk.Button) else type(f).__name__}")
+        if self.seq is not None:
+            self.seq_input(name, down)
+            return False
+        if not down:
+            return False
+        dirs = {"UP": Gtk.DirectionType.UP, "DOWN": Gtk.DirectionType.DOWN,
+                "LEFT": Gtk.DirectionType.LEFT, "RIGHT": Gtk.DirectionType.RIGHT}
+        if name in dirs:
+            self.move_focus(-1 if name in ("UP", "LEFT") else 1)
+        elif name == "A":
+            w = self.get_focus()
+            if isinstance(w, Gtk.Button):
+                w.clicked()
+        elif name == "B" and self.on_back and not self.busy:
+            self.on_back()
+        elif name == "X" and hasattr(self, "details"):
+            self.details.set_visible(not self.details.get_visible())
+        return False
+
+    def buttons(self):  # the buttons of the current screen, in reading order
+        found = []
+        def walk(w):
+            if isinstance(w, Gtk.Button):
+                found.append(w)
+            elif isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    walk(c)
+        walk(self.card)
+        return found
+
+    def move_focus(self, step):
+        # Our own focus order: under gamescope the window is never "active", and GTK's directional focus does not
+        # move there (seen on the device); grab_focus does.
+        bs = self.buttons()
+        if not bs:
+            return
+        f = self.get_focus()
+        i = bs.index(f) if f in bs else -1
+        self.select(bs[(i + step) % len(bs) if i >= 0 else 0])
+
+    def quit(self):
+        import traceback
+        debug("quit from " + " <- ".join(f"{fr.name}:{fr.lineno}" for fr in traceback.extract_stack()[-4:-1]))
+        self.hide()  # leave the screen to Steam at once; the controller comes back a moment later
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        pad = getattr(self, "pad", None)
+        if pad:
+            pad.stop()
+        Gtk.main_quit()
+
+    # -- screens
+    def welcome(self):
+        if not model_ok():
+            return self.screen("GleipnirOS Installer", [label("This installer is only for the Odin 3 Portal."),
+                                                        button("Close", self.quit, "primary")], self.quit)
+        if not from_card():
+            return self.screen("GleipnirOS Installer", [
+                label("GleipnirOS is running from the internal memory."),
+                label("Boot from the microSD card to install or restore (boot menu: UEFI SOURCE = SD).", "small"),
+                button("Close", self.quit, "primary")], self.quit)
+        lay = layout()
+        if lay == "gleipnir":  # (Close/back also always work by touch)
+            return self.screen("GleipnirOS Installer", [
+                label("GleipnirOS is installed on the internal memory, next to Android."),
+                label("Restore Android removes it and gives the whole internal memory back to Android. "
+                      "Android's data is erased too.", "small"),
+                self.column(button("Restore Android", self.restore_warning_1, "warn"),
+                            button("Close", self.quit))], self.quit)
+        if lay != "factory":
+            return self.screen("GleipnirOS Installer", [
+                label("The internal memory has a partition layout this installer does not know, so it will not "
+                      "touch it."), button("Close", self.quit, "primary")], self.quit)
+        intro = [label("Install GleipnirOS on the internal memory (UFS), next to Android? It starts faster than "
+                       "from the microSD card and keeps the card free."),
+                 label("The bootloader and Android's system are never touched. Android keeps the size you choose; "
+                       "its apps and data are erased.", "small"),
+                 label("The internal memory gets a fresh copy of GleipnirOS downloaded from the internet "
+                       "(about 7 GB, Wi-Fi needed; 20 to 30 minutes).", "small")]
+        if FIRST_BOOT:
+            self.screen("Welcome to GleipnirOS", intro + [
+                self.choice("Install on internal memory (UFS)", self.size_screen,
+                            "Choose how much stays for Android; GleipnirOS gets the rest.", "primary"),
+                self.choice("Run from SD card this time", self.quit,
+                            "Next time you start from the card, you come back to this screen."),
+                self.choice("Always run from SD card", self.always_sd,
+                            "This setup will not appear again. The installer stays on the Desktop "
+                            "(Desktop mode: GleipnirOS Installer).")], self.quit)
+        else:
+            self.screen("GleipnirOS Installer", intro + [self.column(
+                button("Install on internal memory (UFS)", self.size_screen, "primary"),
+                button("Close", self.quit))], self.quit)
+
+    def choice(self, text, cb, hint, cls=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_halign(Gtk.Align.CENTER)
+        b = button(text, cb, cls)
+        b.set_size_request(640, -1)
+        box.pack_start(b, False, False, 0)
+        box.pack_start(label(hint, "small"), False, False, 0)
+        return box
+
+    def always_sd(self):
+        os.makedirs(STATE, exist_ok=True)
+        open(DECLINED, "w").write("declined\n")
+        self.screen("Running from the SD card", [
+            label("This question will not appear again."),
+            label("You can still install from Desktop mode: GleipnirOS Installer.", "small"),
+            button("OK", self.quit, "primary")], self.quit)
+
+    def max_android(self):  # the largest multiple of 32 that still leaves 32 GB for GleipnirOS
+        top = int((disk_gib() - MIN_GLEIPNIR) // STEP_GIB) * STEP_GIB
+        return max(MIN_ANDROID, top)
+
+    def size_screen(self):
+        self.mode = "install"
+        self.size_label = label("", "big", markup=True)
+        self.drawing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.drawing.set_halign(Gtk.Align.CENTER)
+        self.screen("How much for Android?", [
+            label("Android's total share of the internal memory (system + apps and data). "
+                  "GleipnirOS gets the rest.", "small"),
+            self.size_label, self.drawing,
+            self.row(button("- 32 GB", lambda: self.set_android(self.android - STEP_GIB)),
+                     button("+ 32 GB", lambda: self.set_android(self.android + STEP_GIB))),
+            label(f"Steps of 32 GB. At least {MIN_ANDROID} GB stay for Android and at least {MIN_GLEIPNIR} GB "
+                  "for GleipnirOS.", "small"),
+            self.row(button("Back", self.welcome), button("Continue", self.check_plan, "primary"))], self.welcome)
+        self.set_android(self.android)
+
+    def set_android(self, n):
+        self.android = min(max(MIN_ANDROID, n), self.max_android())
+        total = disk_gib()
+        self.size_label.set_markup(
+            f"Android <span foreground='#3f7564'>{self.android} GB</span>  ·  GleipnirOS "
+            f"<span foreground='#c63d12'>~{int(total - self.android)} GB</span>")
+        self.draw_disk()
+
+    def draw_disk(self):  # the disk as three coloured blocks, widths proportional to the sizes
+        for c in self.drawing.get_children():
+            self.drawing.remove(c)
+        total, system, width = max(disk_gib(), 1), system_gib(), 760
+        for size, colour, name in ((system, "#8a6a4a", "Android system"), (self.android - system, "#5a8f7b", "Android data"),
+                                   (total - self.android, "#e0541f", "GleipnirOS")):
+            block = Gtk.Label()
+            block.set_markup(f"<span foreground='white' weight='bold'>{name if size / total > 0.12 else ''}</span>")
+            block.set_size_request(max(8, int(width * size / total)), 64)
+            css = Gtk.CssProvider()
+            css.load_from_data(f"label {{ background-color: {colour}; }}".encode())
+            block.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.drawing.pack_start(block, False, False, 0)
+        self.drawing.show_all()
+
+    def check_plan(self):
+        self.screen("Checking the plan...", [label("Asking the installer to check this partition table.")])
+        self.run_one(["plan", "--android-gib", str(self.android)], self.plan_done)
+
+    def plan_done(self, ok, lines):
+        if not ok:
+            return self.failure("The plan was not accepted", lines, self.size_screen)
+        self.install_warning_1()
+
+    # -- warnings with countdown and button sequence
+    def warning(self, title, texts, then, back):
+        widgets = [label(t, "danger" if i == 0 else "text") for i, t in enumerate(texts)]
+        self.count_label = label("", "small")
+        self.steps_box = Gtk.FlowBox()
+        self.steps_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.steps_box.set_max_children_per_line(3)
+        self.steps_box.set_halign(Gtk.Align.CENTER)
+        self.screen(title, widgets + [self.count_label, self.steps_box, label("B: cancel", "small"),
+                                       button("Cancel", back)], back)
+        sid = object()
+        self.seq = {"steps": make_sequence(), "i": 0, "held": set(), "armed": False, "then": then, "back": back,
+                    "id": sid}
+        self.show_steps()
+        self.countdown(10, sid)
+
+    def countdown(self, n, sid):
+        if self.seq is None or self.seq["id"] is not sid:
+            return False  # the user left this screen
+        self.seq["left"] = n
+        if n > 0:
+            self.count_label.set_text(f"Read the warning above... {n}")
+            GLib.timeout_add(1000, self.countdown, n - 1, sid)
+        else:
+            self.seq["armed"] = True
+            self.count_label.set_text("To confirm, do this sequence on the controller:")
+            self.show_steps()
+        return False
+
+    def show_steps(self):
+        for c in self.steps_box.get_children():
+            self.steps_box.remove(c)
+        for k, step in enumerate(self.seq["steps"]):
+            done, nxt = k < self.seq["i"], k == self.seq["i"] and self.seq["armed"]
+            lbl = label(("✓ " if done else f"{k + 1}. ") + step_text(step), "step", wrap=False)
+            lbl.get_style_context().add_class("done" if done else "next" if nxt else "todo")
+            self.steps_box.add(lbl)
+        self.steps_box.show_all()
+
+    def seq_input(self, name, down):
+        s = self.seq
+        if name in HOLD:
+            (s["held"].add if down else s["held"].discard)(name)
+            return
+        if not down:
+            return
+        if name == "B":
+            return s["back"]()
+        if name not in PRESS:
+            return
+        if not s["armed"]:  # still counting down: say so, the press does not count
+            self.count_label.set_markup("<b>Wait for the countdown to finish: " + str(s.get("left", 10)) +
+                                        " s</b>  (buttons do not count yet)")
+            return
+        hold, press = s["steps"][s["i"]]
+        if name == press and (hold is None or hold in s["held"]):
+            s["i"] += 1
+            if s["i"] == len(s["steps"]):
+                then = s["then"]
+                self.seq = None
+                return then()
+        else:
+            s["i"] = 0
+            self.count_label.set_text("Wrong button: start the sequence again.")
+        self.show_steps()
+
+    def install_warning_1(self):
+        self.warning("Everything in Android will be erased", [
+            "EVERYTHING IN ANDROID WILL BE ERASED",
+            "Apps, games, saves, photos and downloads stored in Android are deleted. The microSD card is not "
+            "touched. On its next start Android formats its data, or opens recovery: choose 'Wipe data/factory "
+            "reset' there."], self.install_warning_2, self.size_screen)
+
+    def install_warning_2(self):
+        data = int(self.android - system_gib())
+        self.warning("Last check", [
+            "ANDROID DATA: ERASED",
+            f"Android total: {self.android} GB (system + {data} GB for apps and data)\n"
+            f"GleipnirOS: ~{int(disk_gib() - self.android)} GB on the internal memory"],
+            lambda: self.progress(INSTALL_PHASES), self.size_screen)
+
+    def restore_warning_1(self):
+        self.mode = "restore"
+        self.warning("Restore Android", [
+            "GLEIPNIROS ON THE INTERNAL MEMORY WILL BE ERASED",
+            "Partitions 18-20 are removed and Android gets the whole internal memory. EVERYTHING IN ANDROID IS "
+            "ERASED TOO: apps, games, saves, photos and downloads. The microSD card is not touched."],
+            self.restore_warning_2, self.welcome)
+
+    def restore_warning_2(self):
+        self.warning("Last check", ["GLEIPNIROS (INTERNAL) AND ANDROID DATA: ERASED",
+                                    "Android gets the whole internal memory."],
+                     lambda: self.progress(RESTORE_PHASES), self.welcome)
+
+    # -- running phases
+    def cmd(self, phase, extra=()):
+        if SMOKE:
+            return ["/bin/sh", "-c", "sleep 2; echo PHASE-OK; echo INSTALL-OK"]
+        args = ["pkexec", "--disable-internal-agent", CLI, phase, *extra, "--gui"]
+        if phase == "partition":
+            args += ["--android-gib", str(self.android), "--confirm1", "INSTALL",
+                     "--confirm2", "ERASE ANDROID DATA"]
+        elif phase == "restore-android":
+            args += ["--confirm1", "RESTORE", "--confirm2", "ERASE ANDROID DATA"]
+        return args
+
+    def run_one(self, extra_phase, done):
+        def work():
+            lines = []
+            try:
+                p = subprocess.Popen(["/bin/sh", "-c", "echo PHASE-OK"] if SMOKE else
+                                     ["pkexec", "--disable-internal-agent", CLI, *extra_phase],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for line in p.stdout:
+                    lines.append(line.rstrip())
+                ok = p.wait() == 0 and "PHASE-OK" in lines
+            except OSError as e:
+                lines.append(str(e))
+                ok = False
+            GLib.idle_add(done, ok, lines)
+        threading.Thread(target=work, daemon=True).start()
+
+    def progress(self, phases):
+        self.busy = True
+        os.makedirs(STATE, exist_ok=True)
+        self.logpath = os.path.join(STATE, datetime.datetime.now().strftime("installer-%Y%m%d-%H%M%S.log"))
+        self.rows = {}
+        rows = Gtk.Grid(column_spacing=30, row_spacing=10)
+        rows.set_halign(Gtk.Align.CENTER)
+        for k, (phase, title) in enumerate(phases):
+            rows.attach(label(f"{k + 1}. {title}", "text", wrap=False), 0, k, 1, 1)
+            st = label("waiting", "small", wrap=False)
+            rows.attach(st, 1, k, 1, 1)
+            self.rows[phase] = st
+        self.step_label = label("", "big")
+        self.counters = label("", "text")
+        buf = Gtk.TextBuffer()
+        self.details_buf = buf
+        view = Gtk.TextView(buffer=buf, editable=False, cursor_visible=False)
+        self.details = Gtk.ScrolledWindow()
+        self.details.set_size_request(900, 220)
+        self.details.add(view)
+        self.details.set_no_show_all(True)
+        self.screen("Installing" if phases is INSTALL_PHASES else "Restoring Android", [
+            self.step_label, rows, self.counters,
+            label("Do not turn the device off. X: show or hide details.", "small"), self.details])
+        threading.Thread(target=self.run_phases, args=(phases,), daemon=True).start()
+
+    def log(self, line):
+        with open(self.logpath, "a") as f:
+            f.write(line + "\n")
+        end = self.details_buf.get_end_iter()
+        self.details_buf.insert(end, line + "\n")
+
+    def run_phases(self, phases):
+        out = []
+        for k, (phase, title) in enumerate(phases):
+            GLib.idle_add(self.step_label.set_text, f"Step {k + 1} of {len(phases)}: {title}")
+            GLib.idle_add(self.rows[phase].set_text, "running")
+            lines, ok = [], False
+            try:
+                p = subprocess.Popen(self.cmd(phase), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for raw in p.stdout:
+                    line = raw.rstrip()
+                    m = re.match(r"PROGRESS written=(\d+) downloaded=(\d+) elapsed=(\d+)(?: card=(\d+))?", line)
+                    if m:
+                        w, d, e, c = (int(v or 0) for v in m.groups())
+                        card = f"   ·   Unpacked on the card {mb(c)}" if c and not w else ""
+                        GLib.idle_add(self.counters.set_text, f"Downloaded {mb(d)}{card}   ·   Written {mb(w)}"
+                                                              f"   ·   {e // 60}m {e % 60:02d}s")
+                        continue
+                    lines.append(line)
+                    GLib.idle_add(self.log, line)
+                ok = p.wait() == 0 and "PHASE-OK" in lines and (phase != "verify" or "INSTALL-OK" in lines)
+            except OSError as e:
+                lines.append(str(e))
+            out += lines
+            GLib.idle_add(self.rows[phase].set_text, "done" if ok else "FAILED")
+            if not ok:
+                GLib.idle_add(self.failure, f"{title} did not finish", lines, None)
+                return
+        GLib.idle_add(self.finished, out)
+
+    def failure(self, title, lines, back):
+        self.busy = False
+        tail = "\n".join(lines[-12:]) or "(no output)"
+        log = getattr(self, "logpath", None)
+        view = label(tail, "small")
+        view.set_selectable(True)
+        self.screen(title, [label("Nothing was retried. The bootloader is never written by the installer; the "
+                                  "last lines are below." + (f" Full log: {log}" if log else ""), "text"),
+                            view, button("Back" if back else "Close", back or self.quit, "primary")],
+                    back or self.quit)
+
+    def finished(self, lines):
+        self.busy = False
+        digests = next((l.split("bootloader digests:", 1)[1].strip() for l in reversed(lines)
+                        if "bootloader digests:" in l), "")
+        copied = any("trigger calibration copied" in l for l in lines)
+        if self.mode == "restore":
+            texts = ["GleipnirOS was removed from the internal memory and Android has the whole space back.",
+                     "Boot menu: BOOT MODE = Android. Android may start in recovery mode: if it does, choose "
+                     "'Wipe data/factory reset' and confirm. It then starts fresh."]
+        else:
+            texts = ["GleipnirOS is installed on the internal memory." +
+                     (" Your trigger calibration was copied." if copied else ""),
+                     "To start it: boot menu, BOOT MODE = UEFI, UEFI SOURCE = UFS. The next time you start "
+                     "Android, it may start in recovery mode: if it does, choose 'Wipe data/factory reset' and "
+                     "confirm. It then starts fresh with the size you chose."]
+        self.screen("Done", [label(texts[0]), label(texts[1], "small"),
+                             label(f"Bootloader digests (unchanged): {digests}" if digests else
+                                   "Bootloader checked before and after: unchanged.", "small"),
+                             button("Close", self.quit, "primary")], self.quit)
+
+
+def main():
+    global FIRST_BOOT
+    if FIRST_BOOT and os.path.exists(REQUESTED):  # asked for from Desktop mode: the normal installer, once
+        os.remove(REQUESTED)
+        FIRST_BOOT = False
+    elif FIRST_BOOT and (os.path.exists(DECLINED) or not model_ok() or not from_card() or layout() != "factory"):
+        return
+    win = Installer()
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

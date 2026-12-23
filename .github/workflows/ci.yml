@@ -27,7 +27,7 @@ jobs:
 
       - name: Python, JSON, YAML
         run: |
-          python3 -m py_compile os/dtb/patch-usbss.py os/splash/png2asp.py os/splash/make-art.py os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-cal os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-helper
+          python3 -m py_compile os/dtb/patch-usbss.py os/splash/png2asp.py os/splash/make-art.py os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-cal os/rootfs/usr/libexec/gleipnir/gleipnir-trigger-helper os/rootfs/usr/libexec/gleipnir/gleipnir-installer os/rootfs/usr/libexec/gleipnir/gleipnir-installer-pad
           python3 -m json.tool os/rootfs/usr/share/factory/etc/armada/input-calibration.json >/dev/null
           python3 -c 'import yaml,sys; yaml.safe_load(open(sys.argv[1]))' tools/lima/gleipnir.yaml
 

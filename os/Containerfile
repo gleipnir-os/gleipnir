@@ -20,7 +20,7 @@ COPY splash/ /splash/
 # executables 0755. Without this a user-run program under a 0700 directory fails with 'Permission denied'.
 COPY rootfs/ /rootfs/
 RUN set -eux; find /rootfs -type d -exec chmod 0755 {} +; find /rootfs -type f -exec chmod 0644 {} +; \
-    chmod 0755 /rootfs/usr/libexec/gleipnir/* /rootfs/usr/bin/gleipnir-install /rootfs/usr/share/applications/gleipnir-trigger-calibration.desktop; \
+    chmod 0755 /rootfs/usr/libexec/gleipnir/* /rootfs/usr/bin/gleipnir-install /rootfs/usr/share/applications/gleipnir-trigger-calibration.desktop /rootfs/usr/share/applications/gleipnir-installer.desktop; \
     chown -R -h root:root /rootfs
 RUN set -eux; mkdir -p /splashout; python3 /splash/png2asp.py /splash/gleipnir-splash.png /splashout/splash.asp; \
     test "$(head -c 4 /splashout/splash.asp)" = ASP1
@@ -100,8 +100,8 @@ RUN set -eux; C=/usr/share/alsa/ucm2/conf.d/sm8750; test -f /usr/share/alsa/ucm2
     test -f "$C/AYNTechnologiesCo.Ltd.-Odin3Portal.conf"; \
     test -x /usr/libexec/armada/apply-input-calibration; grep -q '"rsinput"' /usr/libexec/armada/apply-input-calibration
 RUN set -eux; \
-    chmod 0755 /usr/libexec/gleipnir/gleipnir-bridge-sync /usr/libexec/gleipnir/gleipnir-root-on-sd /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper /usr/share/applications/gleipnir-trigger-calibration.desktop; \
-    chmod 0644 /usr/lib/gleipnir/update-lib /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules /usr/share/user-tmpfiles.d/gleipnir.conf /usr/lib/systemd/user/gleipnir-trigger-cal.service; \
+    chmod 0755 /usr/libexec/gleipnir/gleipnir-bridge-sync /usr/libexec/gleipnir/gleipnir-root-on-sd /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper /usr/share/applications/gleipnir-trigger-calibration.desktop /usr/libexec/gleipnir/gleipnir-installer /usr/libexec/gleipnir/gleipnir-installer-pad /usr/share/applications/gleipnir-installer.desktop; \
+    chmod 0644 /usr/lib/gleipnir/update-lib /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules /usr/share/polkit-1/rules.d/50-gleipnir-install.rules /usr/share/user-tmpfiles.d/gleipnir.conf /usr/lib/systemd/user/gleipnir-trigger-cal.service /usr/lib/systemd/user/gleipnir-installer.service; \
     chmod 0644 /usr/lib/systemd/system/armada-bootimg-sync.service.d/zz-gleipnir.conf /usr/lib/systemd/system/bootc-generic-growpart.service.d/zz-gleipnir.conf /usr/lib/gleipnir/BOOTAA64.EFI /usr/lib/gleipnir/dtbs/*.dtb /usr/share/factory/etc/armada/input-calibration.json /usr/lib/tmpfiles.d/gleipnir-input-calibration.conf /usr/lib/systemd/system/armada-input-calibration.service.d/zz-gleipnir.conf /usr/lib/systemd/system/armada-splash-early.service.d/zz-gleipnir.conf; \
     python3 -c 'import json; json.load(open("/usr/share/factory/etc/armada/input-calibration.json"))'
 RUN set -eux; \
@@ -127,10 +127,14 @@ RUN set -eux; \
         for t in beta preview main; do test "$(armada_token_to_channel $t)" = testing || exit 1; done; \
         ! armada_token_to_channel bogus >/dev/null && test "$(armada_channel_to_token testing)" = preview && test "$(armada_channel_to_token stable)" = rel'; \
     test -L /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants/gleipnir-trigger-cal.service; \
-    python3 -m py_compile /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper; find /usr/libexec/gleipnir -name __pycache__ -exec rm -rf {} +; \
+    test -L /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants/gleipnir-installer.service; \
+    python3 -m py_compile /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-trigger-helper /usr/libexec/gleipnir/gleipnir-installer /usr/libexec/gleipnir/gleipnir-installer-pad; find /usr/libexec/gleipnir -name __pycache__ -exec rm -rf {} +; \
     grep -q '"/usr/libexec/gleipnir/gleipnir-trigger-helper"' /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules; \
-    for f in /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/bin/gleipnir-install /usr/share/applications/gleipnir-trigger-calibration.desktop; do setpriv --reuid=65534 --regid=65534 --clear-groups test -x "$f"; done; \
-    for f in /usr/lib/systemd/user/gleipnir-trigger-cal.service /usr/share/user-tmpfiles.d/gleipnir.conf /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules /usr/lib/gleipnir/update-lib; do setpriv --reuid=65534 --regid=65534 --clear-groups test -r "$f"; done; \
+    grep -q '"/usr/bin/gleipnir-install"' /usr/share/polkit-1/rules.d/50-gleipnir-install.rules; \
+    grep -q '"/usr/libexec/gleipnir/gleipnir-installer-pad"' /usr/share/polkit-1/rules.d/50-gleipnir-install.rules; \
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'; \
+    for f in /usr/libexec/gleipnir/gleipnir-trigger-cal /usr/libexec/gleipnir/gleipnir-installer /usr/libexec/gleipnir/gleipnir-installer-pad /usr/bin/gleipnir-install /usr/share/applications/gleipnir-trigger-calibration.desktop /usr/share/applications/gleipnir-installer.desktop; do setpriv --reuid=65534 --regid=65534 --clear-groups test -x "$f"; done; \
+    for f in /usr/lib/systemd/user/gleipnir-trigger-cal.service /usr/lib/systemd/user/gleipnir-installer.service /usr/share/user-tmpfiles.d/gleipnir.conf /usr/share/polkit-1/rules.d/50-gleipnir-trigger-cal.rules /usr/share/polkit-1/rules.d/50-gleipnir-install.rules /usr/lib/gleipnir/update-lib; do setpriv --reuid=65534 --regid=65534 --clear-groups test -r "$f"; done; \
     bad=$(find /usr/libexec/gleipnir /usr/lib/gleipnir /usr/lib/systemd/user/gamescope-session-plus@steam.service.wants /usr/share/user-tmpfiles.d \( -type d ! -perm -o=rx \) -o \( -type f ! -perm -o=r \)); \
     if [ -n "$bad" ]; then echo "$bad"; echo 'GLEIPNIR: files or dirs of our layer not readable by users'; exit 1; fi; \
     test -z "$(find / -xdev -path '*fwupd*' \( -iname '*uefi*' -o -iname '*capsule*' \) -not -path '/proc/*' 2>/dev/null)"; \

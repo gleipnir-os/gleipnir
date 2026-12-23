@@ -1,0 +1,117 @@
+#!/usr/bin/python3
+"""GleipnirOS installer: privileged gamepad reader for the graphical installer (run through pkexec; polkit allows
+only this program and /usr/bin/gleipnir-install, only for the user 'armada'; see 50-gleipnir-install.rules).
+
+In Game Mode InputPlumber hands the controller to Steam as an emulated Steam Deck (hidraw), so grabbing a virtual
+gamepad does not keep Steam out. Like the trigger calibrator, this helper stops InputPlumber, grabs the physical
+gamepad (AYN Odin3 Portal Gamepad) and prints its buttons on stdout, one per line ("READY", then "A 1", "A 0", ...).
+InputPlumber is started again as soon as the GUI goes away (stdin closes), on SIGTERM, or on any error; a transient
+systemd timer, re-armed every minute, starts it within 3 minutes even if this helper is killed.
+"""
+import fcntl, glob, os, select, signal, struct, subprocess, sys, time
+
+NAME = "AYN Odin3 Portal Gamepad"
+EVIOCGRAB = 0x40044590
+# Physical pad (measured on the device with InputPlumber stopped): X and Y are swapped against the virtual pad.
+KEYS = {304: "A", 305: "B", 308: "X", 307: "Y", 310: "LB", 311: "RB", 314: "SELECT", 315: "START",
+        544: "UP", 545: "DOWN", 546: "LEFT", 547: "RIGHT"}
+TRIGGERS = {2: "LT", 5: "RT"}
+
+
+def run(*cmd):
+    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+
+
+class Watchdog:
+    """A transient timer that starts InputPlumber in 3 minutes; re-armed while the helper lives."""
+
+    def __init__(self):
+        self.unit, self.n = None, 0
+
+    def arm(self):
+        old = self.unit
+        self.n += 1
+        self.unit = f"gleipnir-installer-pad-{os.getpid()}-{self.n}"
+        run("systemd-run", "--quiet", f"--unit={self.unit}", "--on-active=180", "systemctl", "start", "inputplumber")
+        if old:
+            run("systemctl", "stop", old + ".timer")
+
+    def drop(self):
+        if self.unit:
+            run("systemctl", "stop", self.unit + ".timer")
+            self.unit = None
+
+
+def out(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def pad_path():
+    for n in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            if open(n).read().strip() == NAME:
+                return "/dev/input/" + n.split("/")[4]
+        except OSError:
+            pass
+    return None
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+    dog, fd = Watchdog(), None
+    try:
+        dog.arm()
+        run("systemctl", "stop", "inputplumber")
+        path = None
+        for _ in range(50):  # the physical pad comes back to the kernel a moment after InputPlumber lets go
+            path = pad_path()
+            if path:
+                break
+            time.sleep(0.1)
+        if not path:
+            out("ERROR physical gamepad not found")
+            return 1
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fcntl.ioctl(fd, EVIOCGRAB, 1)
+        limit = {}
+        for axis in TRIGGERS:
+            info = struct.unpack("6i", fcntl.ioctl(fd, 0x80184540 + axis, bytes(24)))
+            limit[axis] = max(1, info[2] // 2)
+        trig = {}
+        out("READY")
+        size, rearm = struct.calcsize("llHHi"), time.time() + 60
+        while True:
+            r, _, _ = select.select([fd, sys.stdin], [], [], 5)
+            if sys.stdin in r and not sys.stdin.readline():
+                return 0  # the GUI went away
+            if fd in r:
+                data = os.read(fd, size * 64)
+                for i in range(0, len(data) - size + 1, size):
+                    _, _, typ, code, value = struct.unpack("llHHi", data[i:i + size])
+                    if typ == 1 and code in KEYS and value in (0, 1):
+                        out(f"{KEYS[code]} {value}")
+                    elif typ == 3 and code in TRIGGERS:
+                        down = value >= limit[code]
+                        if down != trig.get(code, False):
+                            trig[code] = down
+                            out(f"{TRIGGERS[code]} {int(down)}")
+            if time.time() > rearm:
+                dog.arm()
+                rearm = time.time() + 60
+    except (OSError, ValueError) as e:
+        out(f"ERROR {e}")
+        return 1
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)  # also releases the grab
+            except OSError:
+                pass
+        run("systemctl", "start", "inputplumber")
+        dog.drop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

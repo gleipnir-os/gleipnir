@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GleipnirOS Installer
+Comment=Install GleipnirOS on the internal memory next to Android, or restore Android
+Exec=/usr/libexec/gleipnir/gleipnir-installer --desktop
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;

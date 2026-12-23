@@ -1,0 +1,12 @@
+// GleipnirOS internal-storage installer: the device user may run exactly /usr/bin/gleipnir-install and the installer's
+// gamepad helper as root, without a password, so the graphical installer works from the first-boot game session (no
+// seat there, so the check is on the user, as in 50-gleipnir-trigger-cal.rules). The installer's own confirmations
+// still apply. Nothing else is granted.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        (action.lookup("program") == "/usr/bin/gleipnir-install" ||
+         action.lookup("program") == "/usr/libexec/gleipnir/gleipnir-installer-pad") &&
+        subject.user == "armada") {
+        return polkit.Result.YES;
+    }
+});
