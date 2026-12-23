@@ -52,6 +52,8 @@ I="localhost/gleipnir-os:$VERSION"
 r() { sudo podman run --rm "$I" "$@" </dev/null; }
 r grep -qx "PRETTY_NAME=\"GleipnirOS (Armada 20261109) $VERSION\"" /usr/lib/os-release
 r grep -qx "DEFAULT_HOSTNAME=gleipnir" /usr/lib/os-release
+r grep -qx "SCREEN_WIDTH=1920" /usr/lib/environment.d/60-gleipnir-screen.conf
+r grep -qx "SCREEN_HEIGHT=1080" /usr/lib/environment.d/60-gleipnir-screen.conf
 r sha256sum /usr/lib/gleipnir/BOOTAA64.EFI | grep -q "^$BSHA "
 r test -f /usr/lib/gleipnir/dtbs/cq8725s-ayn-odin3portal.dtb
 r test -L /usr/share/alsa/ucm2/conf.d/sm8750/AYNTechnologiesCo.Ltd.-Odin3Portal.conf
