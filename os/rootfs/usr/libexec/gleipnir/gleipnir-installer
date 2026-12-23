@@ -473,13 +473,15 @@ class Installer(Gtk.Window):
     def quit(self):
         import traceback
         debug("quit from " + " <- ".join(f"{fr.name}:{fr.lineno}" for fr in traceback.extract_stack()[-4:-1]))
-        self.hide()  # leave the screen to Steam at once; the controller comes back a moment later
+        pad = getattr(self, "pad", None)
+        # Destroy the window first (hide() left it on screen under gamescope for a second or two): Steam gets the
+        # screen at once, and the controller comes back a moment later, when the helper has restarted InputPlumber.
+        # "destroy" also ends the main loop.
+        self.destroy()
         while Gtk.events_pending():
             Gtk.main_iteration()
-        pad = getattr(self, "pad", None)
         if pad:
             pad.stop()
-        Gtk.main_quit()
 
     # -- screens
     def welcome(self):
@@ -507,8 +509,8 @@ class Installer(Gtk.Window):
                        "from the microSD card and keeps the card free."),
                  label("The bootloader and Android's system are never touched. Android keeps the size you choose; "
                        "its apps and data are erased.", "small"),
-                 label("The internal memory gets a fresh copy of GleipnirOS downloaded from the internet "
-                       "(about 7 GB, Wi-Fi needed; 20 to 30 minutes).", "small")]
+                 label("The internal memory gets a copy of the system on this card, with your settings, Wi-Fi "
+                       "and Steam (no download; about 5 minutes).", "small")]
         if FIRST_BOOT:
             self.screen("Welcome to GleipnirOS", intro + [
                 self.choice("Install on internal memory (UFS)", self.size_screen,
@@ -590,6 +592,34 @@ class Installer(Gtk.Window):
     def plan_done(self, ok, lines):
         if not ok:
             return self.failure("The plan was not accepted", lines, self.size_screen)
+        m = next((re.match(r"GAMES bytes=(\d+) fits=([01])", l) for l in lines if l.startswith("GAMES ")), None)
+        self.games_bytes, self.games_fit = (int(m.group(1)), m.group(2) == "1") if m else (0, False)
+        self.games = False
+        self.games_screen()
+
+    # -- games installed on the card: copied only if they fit and the user wants them
+    def games_screen(self):
+        g = self.games_bytes
+        if g < 200 * 1024 * 1024:  # nothing worth asking about
+            return self.install_warning_1()
+        size = f"{g / 1e9:.1f} GB"
+        if not self.games_fit:
+            return self.screen("Your games stay on the card", [
+                label(f"The games installed on this card ({size}) do not fit on the internal memory next to the "
+                      "system with the size you chose, so they are not copied."),
+                label("Your settings, Wi-Fi and Steam account are copied. The games can be downloaded again, or "
+                      "you can choose a smaller share for Android.", "small"),
+                self.row(button("Back", self.size_screen), button("Continue", self.install_warning_1, "primary"))],
+                self.size_screen)
+        minutes = max(1, round(g / 60e6 / 60))  # the copy from the card ran at about 60 MB/s in testing
+        self.screen("Copy your games too?", [
+            label(f"This card has {size} of installed games. They fit on the internal memory."),
+            label(f"Copying them adds about {minutes} min to the install and saves downloading them again.", "small"),
+            self.row(button("Back", self.size_screen), button("Don't copy", self.install_warning_1),
+                     button("Copy games", self.with_games, "primary"))], self.size_screen)
+
+    def with_games(self):
+        self.games = True
         self.install_warning_1()
 
     # -- warnings with countdown and button sequence
@@ -694,6 +724,8 @@ class Installer(Gtk.Window):
         if phase == "partition":
             args += ["--android-gib", str(self.android), "--confirm1", "INSTALL",
                      "--confirm2", "ERASE ANDROID DATA"]
+        elif phase == "finalize" and getattr(self, "games", False):
+            args += ["--games"]
         elif phase == "restore-android":
             args += ["--confirm1", "RESTORE", "--confirm2", "ERASE ANDROID DATA"]
         return args
@@ -756,12 +788,16 @@ class Installer(Gtk.Window):
                 p = subprocess.Popen(self.cmd(phase), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 for raw in p.stdout:
                     line = raw.rstrip()
-                    m = re.match(r"PROGRESS written=(\d+) downloaded=(\d+) elapsed=(\d+)(?: card=(\d+))?", line)
+                    m = re.match(r"PROGRESS written=(\d+) downloaded=(\d+) elapsed=(\d+)(?: card=(\d+))?"
+                                 r"(?: total=(\d+))?", line)
                     if m:
-                        w, d, e, c = (int(v or 0) for v in m.groups())
-                        card = f"   ·   Unpacked on the card {mb(c)}" if c and not w else ""
-                        GLib.idle_add(self.counters.set_text, f"Downloaded {mb(d)}{card}   ·   Written {mb(w)}"
-                                                              f"   ·   {e // 60}m {e % 60:02d}s")
+                        w, d, e, c, t = (int(v or 0) for v in m.groups())
+                        if t and not d:  # copy from the card: what is written against what the card holds
+                            text = f"Copied {mb(w)}   ·   from the card, about {mb(t)}"
+                        else:
+                            card = f"   ·   Unpacked on the card {mb(c)}" if c and not w else ""
+                            text = f"Downloaded {mb(d)}{card}   ·   Written {mb(w)}"
+                        GLib.idle_add(self.counters.set_text, f"{text}   ·   {e // 60}m {e % 60:02d}s")
                         continue
                     lines.append(line)
                     GLib.idle_add(self.log, line)
@@ -791,13 +827,17 @@ class Installer(Gtk.Window):
         digests = next((l.split("bootloader digests:", 1)[1].strip() for l in reversed(lines)
                         if "bootloader digests:" in l), "")
         copied = any("trigger calibration copied" in l for l in lines)
+        cloned = any("user's home copied" in l for l in lines)
+        games = any("games included" in l for l in lines)
         if self.mode == "restore":
             texts = ["GleipnirOS was removed from the internal memory and Android has the whole space back.",
                      "Boot menu: BOOT MODE = Android. Android may start in recovery mode: if it does, choose "
                      "'Wipe data/factory reset' and confirm. It then starts fresh."]
         else:
             texts = ["GleipnirOS is installed on the internal memory." +
-                     (" Your trigger calibration was copied." if copied else ""),
+                     (" Your settings, Wi-Fi and Steam came along" + (", games included." if games else ".")
+                      if cloned else "") +
+                     (" Your trigger calibration was copied." if copied and not cloned else ""),
                      "To start it: boot menu, BOOT MODE = UEFI, UEFI SOURCE = UFS. The next time you start "
                      "Android, it may start in recovery mode: if it does, choose 'Wipe data/factory reset' and "
                      "confirm. It then starts fresh with the size you chose."]

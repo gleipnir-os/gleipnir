@@ -18,9 +18,11 @@ the Armada image (pinned by digest) plus a small Gleipnir layer. Updates are ato
 ## Install
 - **microSD**: flash the image, insert, and boot with the boot menu set to BOOT MODE = UEFI, UEFI SOURCE = SD. Internal storage is not touched.
   If Android ever offers to "format" or "set up" the card, **say no**: that erases GleipnirOS.
-- **Internal storage, dual boot with Android**: from GleipnirOS running on the card, `sudo gleipnir-install`
-  (phases `plan` → `partition` → `format` → `deploy` → `finalize` → `verify`; see `docs/spec/installer-ufs.md`).
-  You choose Android's total size (32, 64 or 128 GiB, or more). Then boot with UEFI SOURCE = UFS.
+- **Internal storage, dual boot with Android**: from GleipnirOS running on the card, the GleipnirOS Installer (offered
+  at first boot in Game Mode, and on the Desktop) or `sudo gleipnir-install` (phases `plan` → `partition` → `format` →
+  `deploy` → `finalize` → `verify`; see `docs/spec/installer-ufs.md`). You choose Android's total size (32, 64 or
+  128 GiB, or more). The internal storage gets a copy of the card, with your settings, Wi-Fi and Steam, in about
+  5 minutes and with no download. Then boot with UEFI SOURCE = UFS.
   **This erases everything in Android** (apps, games, saves, photos). On its next start Android formats its data, or opens
   recovery: choose "Wipe data/factory reset". The installer asks twice before writing anything.
 - **Restore Android** (`gleipnir-install restore-android`) removes GleipnirOS from the internal storage and gives the whole

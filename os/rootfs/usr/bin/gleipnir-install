@@ -4,21 +4,27 @@
 # system partitions (1-16): only the GPT of /dev/sda from partition 17 on, and the new partitions 18-20.
 # Spec: docs/spec/installer-ufs.md. Phases (run one at a time; each prints PHASE-OK at the end):
 #   check                               read-only: device, layout, tools, network
-#   plan      --android-gib N           read-only: dry run of the new partition table
+#   plan      --android-gib N           read-only: dry run of the new partition table; also prints the games installed
+#                                       on the card and whether they fit ("GAMES bytes=<B> fits=<0|1>")
 #             N = Android's total share of the disk, system partitions included (suggested 32, 64 or 128;
 #             any whole number from 32 works). GleipnirOS starts exactly at N GiB from the start of the disk.
 #   partition --android-gib N           shrink userdata (ERASES ANDROID DATA), create 18-20; asks twice on the terminal
 #   format                              new filesystems on 18-20 (fresh UUIDs)
-#   deploy [--offline]                  bootc install to-filesystem of ghcr.io/gleipnir-os/gleipnir-os:stable, or with
-#                                       --offline of the system running on the card (slower, and its first update
-#                                       downloads the same version again); progress line
-#   finalize                            ESP: bridge, device trees, boot entries; mount units
+#   deploy [--network]                  copy the system running on the card to the internal storage (ostree pull-local
+#                                       + ostree admin deploy: no download, nothing unpacked on the card, same image
+#                                       digest, so updates see it as current); with --network: bootc install
+#                                       to-filesystem of ghcr.io/gleipnir-os/gleipnir-os:stable instead; progress line
+#   finalize [--games]                  clones the card's settings onto the internal install (/etc but machine-id and
+#                                       fstab; /var with the user's home and Steam, but caches, logs and temporary
+#                                       files; games only with --games, if they fit); ESP: bridge, device trees, boot
+#                                       entries; mount units
 #   verify                              read-only checks of the internal install (from the card, or booted from it)
 #   restore-android                     remove 18-20, whole disk back to userdata (ERASES GleipnirOS on the internal
 #                                       storage AND Android data); asks twice on the terminal
 # --gui --confirm1 W --confirm2 W       for the graphical installer: no terminal; the two confirmation words are
 #                                       given as arguments (checked exactly like the terminal ones); progress is
-#                                       printed once a second as "PROGRESS written=<B> downloaded=<B> elapsed=<s>"
+#                                       printed once a second as "PROGRESS written=<B> downloaded=<B> elapsed=<s>
+#                                       card=<B> total=<B>" (total: what the copy from the card will write; 0 if unknown)
 set -uo pipefail
 IMAGE=ghcr.io/gleipnir-os/gleipnir-os:stable
 DISK=/dev/sda
@@ -50,16 +56,64 @@ case "${1:-}" in partition|format|deploy|finalize|restore-android)
   fi ;;
 esac
 PHASE="${1:-}"; shift || true
-ANDROID_GIB=""; OFFLINE=0; GUI=0; C1=""; C2=""
+ANDROID_GIB=""; NETWORK=0; GAMES=0; GUI=0; C1=""; C2=""
 while [ $# -gt 0 ]; do case "$1" in
   --android-gib) ANDROID_GIB="${2:-}"; shift 2 ;;
-  --offline) OFFLINE=1; shift ;;
+  --network) NETWORK=1; shift ;;
+  --games) GAMES=1; shift ;;
+  --offline) shift ;;   # older name of the default (copy from the card)
   --gui) GUI=1; shift ;;
   --confirm1) C1="${2:-}"; shift 2 ;;
   --confirm2) C2="${2:-}"; shift 2 ;;
   *) stop "unknown option $1" ;;
 esac; done
 
+SREPO=/sysroot/ostree/repo
+card_ids() {  # the filesystem and partition UUIDs of the card the system runs from (one per line)
+  local src dev; src=$(findmnt -no SOURCE /sysroot 2>/dev/null | sed 's/\[.*//'); dev=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)
+  [ -n "$dev" ] && lsblk -rno UUID,PARTUUID "/dev/$dev" | tr ' ' '\n' | grep -v '^$' | sort -u
+}
+STEAMAPPS=/var/home/armada/.local/share/Steam/steamapps
+rx() { local f t=0; for f in /sys/class/net/*/statistics/rx_bytes; do case "$f" in */lo/*) continue;; esac
+       t=$(( t + $(cat "$f" 2>/dev/null || echo 0) )); done; echo "$t"; }
+gb() { awk "BEGIN{printf \"%.1f\", $1/1e9}"; }
+ticker_start() {  # ticker_start <what>: once a second, bytes written to the target (and, with --network, downloaded
+  # and unpacked on the card), against TOTAL (what the copy from the card will write; 0 if unknown)
+  local what="$1"
+  base=$(df -B1 --output=used "$TARGET" | tail -1); cbase=$(df -B1 --output=used /var | tail -1); rx0=$(rx); t0=$(date +%s)
+  ( while sleep 1; do
+      used=$(( $(df -B1 --output=used "$TARGET" | tail -1) - base )); got=$(( $(rx) - rx0 )); el=$(( $(date +%s) - t0 ))
+      card=$(( $(df -B1 --output=used /var | tail -1) - cbase ))
+      [ "$used" -lt 0 ] && used=0; [ "$got" -lt 0 ] && got=0; [ "$card" -lt 0 ] && card=0
+      [ "$NETWORK" = 0 ] && { got=0; card=0; }
+      if [ "$GUI" = 1 ]; then echo "PROGRESS written=$used downloaded=$got elapsed=$el card=$card total=$TOTAL"
+      elif [ $((el % 5)) = 0 ]; then
+        if [ "$NETWORK" = 0 ]; then
+          printf '\rgleipnir-install: %s... %s GB written (source ~%s GB), %dm%02ds   ' "$what" "$(gb $used)" "$(gb $TOTAL)" $((el/60)) $((el%60))
+        else
+          printf '\rgleipnir-install: %s... %s GB written, %s GB downloaded, %s GB on the card, %dm%02ds   ' \
+            "$what" "$(gb $used)" "$(gb $got)" "$(gb $card)" $((el/60)) $((el%60))
+        fi
+      fi
+    done ) & ticker=$!
+  trap 'kill "$ticker" 2>/dev/null || true' EXIT
+}
+ticker_stop() { kill "$ticker" 2>/dev/null || true; wait "$ticker" 2>/dev/null || true; trap - EXIT; echo; }
+card_source() {  # what the card runs, for the copy: sets SCS (commit), SORIGIN (origin file), IREF (image ref), MD (digest)
+  local ser img
+  read -r SCS ser img < <(bootc status --json 2>/dev/null | python3 -c 'import json,sys
+b=json.load(sys.stdin)["status"]["booted"]; print(b["ostree"]["checksum"], b["ostree"]["deploySerial"], b["image"]["image"]["image"])' 2>/dev/null)
+  [ -n "${SCS:-}" ] || return 1
+  # Any GleipnirOS channel (stable, testing): the internal install follows the same channel as the card.
+  case "$img" in "${IMAGE%:*}":*) ;; *) say "the card runs $img, not GleipnirOS (${IMAGE%:*})"; return 1 ;; esac
+  SORIGIN=/sysroot/ostree/deploy/default/deploy/$SCS.$ser.origin
+  grep -qx "container-image-reference=ostree-unverified-registry:$img" "$SORIGIN" 2>/dev/null || { say "unexpected origin in $SORIGIN"; return 1; }
+  IREF=$(for r in $(ostree refs --repo=$SREPO | grep '^ostree/container/image/'); do
+           [ "$(ostree rev-parse --repo=$SREPO "$r")" = "$SCS" ] && echo "$r"; done)
+  [ -n "$IREF" ] && [ "$(wc -l <<<"$IREF")" = 1 ] || { say "no single image ref for the running commit"; return 1; }
+  MD=$(ostree show --repo=$SREPO --print-metadata-key=ostree.manifest-digest "$IREF" 2>/dev/null | tr -d "'")
+  [ -n "$MD" ] || { say "the image ref has no manifest digest"; return 1; }
+}
 booted_root() { findmnt -no SOURCE /sysroot 2>/dev/null || findmnt -no SOURCE /; }
 common_checks() {
   local root model
@@ -143,10 +197,10 @@ check)
   common_checks
   say "bootloader digests: $(digests)"
   say "layout: $(layout)"
-  for t in sgdisk partprobe mkfs.vfat mkfs.ext4 mkfs.btrfs btrfs podman bootc skopeo fatlabel; do
+  for t in sgdisk partprobe mkfs.vfat mkfs.ext4 mkfs.btrfs btrfs ostree podman bootc skopeo fatlabel python3 tar; do
     command -v "$t" >/dev/null && say "tool $t: ok" || say "tool $t: MISSING"; done
-  bootc image copy-to-storage --help >/dev/null 2>&1 && say "offline install (bootc image copy-to-storage): ok" \
-    || say "offline install (--offline): NOT AVAILABLE"
+  if card_source; then say "install from the card: ok ($(bootc status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["booted"]["image"]["image"]["image"])' 2>/dev/null), $MD, $(ostree refs --repo=$SREPO | grep -c '^ostree/container/blob/') layers)"
+  else say "install from the card: NOT POSSIBLE (use --network)"; fi
   say "image: $(skopeo inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.image.version"}}' "docker://$IMAGE" 2>&1 | tail -1)"
   say "card free: $(df -h --output=avail /var | tail -1)"
   sgdisk -p "$DISK" | tail -6
@@ -155,6 +209,13 @@ plan)
   common_checks; [ "$(layout)" = factory ] || stop "the internal storage is not in the factory layout"
   plan_args
   sgdisk -P "${SGARGS[@]}" -p "$DISK" | tail -8
+  # Games installed on the card can come along (finalize --games) if they fit next to the copied system, with margin.
+  games=$(du -sb "$STEAMAPPS" 2>/dev/null | awk '{print $1}'); games=${games:-0}
+  cused=$(df -B1 --output=used /sysroot | tail -1)
+  room=$(( FREE_GIB * 1024 * 1024 * 1024 - (cused - games) * 12 / 10 - 8 * 1024 * 1024 * 1024 ))
+  fits=0; [ "$room" -gt $(( games * 105 / 100 )) ] && fits=1
+  say "games installed on the card: $(gb $games) GB ($([ "$fits" = 1 ] && echo "they fit" || echo "they do not fit"))"
+  echo "GAMES bytes=$games fits=$fits"
   echo PHASE-OK ;;
 partition)
   common_checks; [ "$(layout)" = factory ] || stop "the internal storage is not in the factory layout"
@@ -200,44 +261,61 @@ deploy)
   [ -z "$(find "$TARGET" -mindepth 1 -maxdepth 1 ! -name boot -print -quit)" ] || stop "the target root is not empty (run format first)"
   RU=$(blkid -s UUID -o value "$(part gleipnir_root)"); BU=$(blkid -s UUID -o value "$(part gleipnir_boot)")
   [ -n "$RU" ] && [ -n "$BU" ] || fail "missing filesystem UUIDs (run format)"
-  rx() { local f t=0; for f in /sys/class/net/*/statistics/rx_bytes; do case "$f" in */lo/*) continue;; esac
-         t=$(( t + $(cat "$f" 2>/dev/null || echo 0) )); done; echo "$t"; }
-  base=$(df -B1 --output=used "$TARGET" | tail -1); cbase=$(df -B1 --output=used /var | tail -1); rx0=$(rx); t0=$(date +%s)
-  ( while sleep 1; do  # bytes written to the internal storage, bytes downloaded, elapsed time (from the download on)
-      used=$(( $(df -B1 --output=used "$TARGET" | tail -1) - base )); got=$(( $(rx) - rx0 )); el=$(( $(date +%s) - t0 ))
-      card=$(( $(df -B1 --output=used /var | tail -1) - cbase ))  # the image unpacked on the card before the copy
-      [ "$used" -lt 0 ] && used=0; [ "$got" -lt 0 ] && got=0; [ "$card" -lt 0 ] && card=0
-      if [ "$GUI" = 1 ]; then echo "PROGRESS written=$used downloaded=$got elapsed=$el card=$card"
-      elif [ $((el % 5)) = 0 ]; then
-        printf '\rgleipnir-install: installing... %s GB written, %s GB downloaded, %s GB on the card, %dm%02ds   ' \
-          "$(awk "BEGIN{printf \"%.1f\", $used/1e9}")" "$(awk "BEGIN{printf \"%.1f\", $got/1e9}")" \
-          "$(awk "BEGIN{printf \"%.1f\", $card/1e9}")" $((el/60)) $((el%60))
-      fi
-    done ) & ticker=$!
-  trap 'kill "$ticker" 2>/dev/null || true' EXIT
-  # Default: $IMAGE from the registry, so the install carries the registry digest and updates see it as current.
-  # --offline: the system running on the card is exported to local container storage (bootc image copy-to-storage)
-  # and installed from there; the export gets a new digest, so the first update downloads the same version again.
-  # Either way the installed system follows $IMAGE for updates.
-  # (Installing straight from the registry with the card's own bootc was tried and does not work: bootc then reads the
-  # card's ostree repository as the source and refuses it because it holds more than one commit.)
-  if [ "$OFFLINE" = 0 ]; then SRC=$IMAGE
-    if [ "$GUI" = 1 ]; then podman pull -q "$IMAGE" || fail "podman pull (no network? try --offline)"  # the GUI counts bytes
-    else podman pull "$IMAGE" || fail "podman pull (no network? try --offline)"; fi
-  else SRC=localhost/gleipnir-install:source
-    grep -q 'ghcr.io/gleipnir-os/gleipnir-os' <<<"$(bootc status 2>/dev/null)" || stop "the card is not running a GleipnirOS image (run without --offline)"
-    say "copying the system running on the card to local storage..."
-    bootc image copy-to-storage --target "$SRC" || fail "bootc image copy-to-storage"
+  TOTAL=0
+  if [ "$NETWORK" = 0 ]; then
+    card_source || stop "cannot install from the card (run with --network)"
+    mapfile -t BLOBS < <(ostree refs --repo=$SREPO | grep '^ostree/container/blob/')
+    say "source: the card ($MD, ${#BLOBS[@]} layers); measuring..."
+    TOTAL=$(du -sb --apparent-size "$SREPO/objects" | awk '{print $1}')
+    ostree admin init-fs --modern "$TARGET" >/dev/null || fail "ostree admin init-fs"
+    ostree admin os-init --sysroot="$TARGET" default >/dev/null || fail "ostree admin os-init"
+    TR="$TARGET/ostree/repo"
+    ostree config --repo="$TR" set core.min-free-space-size 2GB && ostree config --repo="$TR" set sysroot.bootloader none \
+      && ostree config --repo="$TR" set sysroot.bootprefix true || fail "repo config"
   fi
-  say "source: $SRC $(podman image inspect --format '{{.Digest}}' "$SRC")"
-  podman run --rm --privileged --pid=host --net=host --security-opt label=type:unconfined_t \
-    -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$TARGET:/target" \
-    "$SRC" bootc install to-filesystem --source-imgref "containers-storage:$SRC" --target-imgref "$IMAGE" "${KARGS[@]}" \
-      --root-mount-spec "UUID=$RU" --boot-mount-spec "UUID=$BU" /target; rc=$?
-  kill "$ticker" 2>/dev/null || true; wait "$ticker" 2>/dev/null || true; trap - EXIT; echo
-  say "downloaded during the install: $(awk "BEGIN{printf \"%.1f\", ($(rx) - rx0)/1e9}") GB"
-  podman rmi "$SRC" >/dev/null 2>&1 && say "temporary image removed from the card" || say "note: could not remove $SRC"
-  [ "$rc" = 0 ] || fail "bootc install"
+  if [ "$NETWORK" = 0 ]; then ticker_start "copying the system from the card"; else ticker_start installing; fi
+  if [ "$NETWORK" = 0 ]; then
+    # Default: the card already holds the image in its ostree repository (the image ref with the registry's manifest
+    # digest, and one ref per layer). Copy those refs to the internal storage and deploy the same commit with the same
+    # origin: nothing is downloaded or unpacked on the card, the digest stays the registry's (so updates see the
+    # system as current), and the layer refs keep later updates incremental. bootc install did the same plus a
+    # bootupd state that GleipnirOS does not use (bootloader-update.service is masked in the image).
+    ostree pull-local --repo="$TR" "$SREPO" "$IREF" "${BLOBS[@]}"; rc=$?
+    if [ "$rc" = 0 ]; then
+      KA=(); for a in $(cat /proc/cmdline); do case "$a" in   # the card's boot options, with the internal UUIDs
+        BOOT_IMAGE=*|ostree=*) ;; root=*) KA+=(--karg-append "root=UUID=$RU") ;; boot=*) KA+=(--karg-append "boot=UUID=$BU") ;;
+        *) KA+=(--karg-append "$a") ;; esac; done
+      printf '%s\n' "${KA[@]}" | grep -qx 'rootflags=subvol=/root' || KA+=(--karg-append rootflags=subvol=/root)
+      ostree admin deploy --sysroot="$TARGET" --stateroot=default --origin-file="$SORIGIN" --karg-none "${KA[@]}" "$SCS"; rc=$?
+    fi
+  else
+    # --network: $IMAGE from the registry with bootc install. (Installing straight from the registry with the card's
+    # own bootc does not work: bootc reads the card's ostree repository as the source and refuses it because it holds
+    # more than one commit; bootc image copy-to-storage gives the image a new digest, so it is not used.)
+    SRC=$IMAGE
+    if [ "$GUI" = 1 ]; then podman pull -q "$IMAGE" || fail "podman pull (no network?)"  # the GUI counts bytes
+    else podman pull "$IMAGE" || fail "podman pull (no network?)"; fi
+    say "source: $SRC $(podman image inspect --format '{{.Digest}}' "$SRC")"
+    podman run --rm --privileged --pid=host --net=host --security-opt label=type:unconfined_t \
+      -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$TARGET:/target" \
+      "$SRC" bootc install to-filesystem --source-imgref "containers-storage:$SRC" --target-imgref "$IMAGE" "${KARGS[@]}" \
+        --root-mount-spec "UUID=$RU" --boot-mount-spec "UUID=$BU" /target; rc=$?
+  fi
+  ticker_stop
+  if [ "$NETWORK" = 0 ]; then
+    [ "$rc" = 0 ] || fail "copy from the card (ostree)"
+    mapfile -t deps < <(find "$TARGET/ostree/deploy/default/deploy" -mindepth 1 -maxdepth 1 -type d)
+    [ "${#deps[@]}" -eq 1 ] || fail "expected one deployment, found ${#deps[@]}"
+    printf 'UUID=%s /boot auto ro 0 0\n' "$BU" > "${deps[0]}/etc/fstab" || fail "write fstab"   # as bootc install writes it
+    ostree config --repo="$TR" set sysroot.readonly true || fail "repo config"
+    tmd=$(ostree show --repo="$TR" --print-metadata-key=ostree.manifest-digest "$IREF" 2>/dev/null | tr -d "'")
+    [ "$tmd" = "$MD" ] || fail "image digest on the internal storage ($tmd) differs from the card's ($MD)"
+    say "copied from the card: $(ostree refs --repo="$TR" | wc -l) refs, digest $tmd, $(gb $(( $(df -B1 --output=used "$TARGET" | tail -1) - base ))) GB"
+  else
+    say "downloaded during the install: $(gb $(( $(rx) - rx0 ))) GB"
+    podman rmi "$SRC" >/dev/null 2>&1 && say "temporary image removed from the card" || say "note: could not remove $SRC"
+    [ "$rc" = 0 ] || fail "bootc install"
+  fi
   echo PHASE-OK ;;
 finalize)
   common_checks; mount_target
@@ -246,7 +324,57 @@ finalize)
   findmnt -R -no TARGET,OPTIONS "$TARGET"
   mapfile -t deps < <(find "$TARGET/ostree/deploy/default/deploy" -mindepth 1 -maxdepth 1 -type d)
   [ "${#deps[@]}" -eq 1 ] || fail "expected one deployment, found ${#deps[@]}"
-  DEP=${deps[0]}; U="$DEP/usr"
+  DEP=${deps[0]}; U="$DEP/usr"; SV="$TARGET/ostree/deploy/default/var"
+  # Clone the card's state, so the first start from the internal storage is not a fresh setup: same commit on both
+  # sides, so /etc and /var carry everything (Wi-Fi, Bluetooth, time zone, calibration, the user's home with Steam
+  # updated and signed in). Not carried: machine-id (each install keeps its own), the card's fstab and mount units,
+  # caches, logs, temporary files, container storage, installer state; games only with --games and if they fit.
+  # The deploy already made a factory /var and /etc from the image; the card's go over them. Steam keeps running in
+  # Game Mode, so a file may change while it is read: tar then exits 1, which is fine.
+  clone() {  # clone <from> <to> <tar options...>
+    local from="$1" to="$2"; shift 2
+    tar -C "$from" --one-file-system --xattrs --acls --numeric-owner --warning=no-file-changed \
+        --warning=no-file-ignored --warning=no-file-removed -cpf - "$@" . | tar -C "$to" --xattrs --acls --numeric-owner -xpf -
+    local t=("${PIPESTATUS[@]}")
+    { [ "${t[0]}" = 0 ] || [ "${t[0]}" = 1 ]; } && [ "${t[1]}" = 0 ]
+  }
+  # Nothing in /etc may point at the card's partitions: the card carries mount units of its own (-.mount, boot.mount,
+  # boot-efi.mount, made when its image was built) that would make the internal install wait for the card and stop
+  # in emergency mode (seen in testing). Every file that names one of the card's UUIDs stays behind, with the links
+  # that enable it.
+  mapfile -t CID < <(card_ids); [ "${#CID[@]}" -gt 0 ] || fail "cannot read the card's partition UUIDs"
+  EX=(--exclude=./machine-id --exclude=./fstab --exclude=./.updated); UNITS=(boot-efi.mount)
+  while IFS= read -r f; do
+    EX+=(--exclude=".${f#/etc}"); UNITS+=("$(basename "$f")"); say "not copied (points at the card): $f"
+  done < <(grep -rIlF -f <(printf '%s\n' "${CID[@]}") /etc 2>/dev/null)
+  for u in "${UNITS[@]}"; do
+    while IFS= read -r l; do EX+=(--exclude=".${l#/etc}"); done < <(find /etc/systemd -name "$u" 2>/dev/null)
+  done
+  clone /etc "$DEP/etc" "${EX[@]}" || fail "copy the settings (/etc)"
+  left=$(grep -rIlF -f <(printf '%s\n' "${CID[@]}") "$DEP/etc" 2>/dev/null); [ -z "$left" ] || fail "settings still point at the card: $left"
+  say "settings (/etc) copied from the card; saved Wi-Fi networks: $(ls "$DEP/etc/NetworkManager/system-connections" 2>/dev/null | wc -l)"
+  [ -f "$DEP/etc/armada/input-calibration.json" ] && say "trigger calibration copied from the card"
+  VX=(--exclude=./tmp --exclude=./cache --exclude=./log --exclude=./lib/containers --exclude=./lib/gleipnir/gpt-backup
+      --exclude=./lib/systemd/coredump --exclude=./lib/systemd/random-seed --exclude=./lib/dbus/machine-id
+      --exclude=./.updated --exclude=./.ostree-selabeled
+      --exclude=./home/armada/.cache --exclude=./home/armada/.local/state/gleipnir
+      --exclude=./home/armada/.local/share/Steam/logs --exclude=./home/armada/.local/share/Steam/appcache/httpcache
+      --exclude=./home/armada/.local/share/Steam/config/htmlcache
+      --exclude=./home/armada/.steam/steam.pid --exclude=./home/armada/.steam/steam.pipe)
+  games=$(du -sb "$STEAMAPPS" 2>/dev/null | awk '{print $1}'); games=${games:-0}
+  if [ "$GAMES" = 1 ]; then
+    avail=$(df -B1 --output=avail "$TARGET" | tail -1)
+    if [ "$avail" -gt $(( games * 105 / 100 + 8 * 1024 * 1024 * 1024 )) ]; then say "games: copying $(gb $games) GB"
+    else GAMES=0; say "games: $(gb $games) GB do not fit on the internal storage ($(gb $avail) GB free): not copied"; fi
+  fi
+  [ "$GAMES" = 1 ] || VX+=(--exclude=./home/armada/.local/share/Steam/steamapps)
+  TOTAL=$(du -sb --apparent-size /var/home/armada 2>/dev/null | awk '{print $1}'); TOTAL=${TOTAL:-0}
+  [ "$GAMES" = 1 ] || TOTAL=$(( TOTAL - games )); [ "$TOTAL" -lt 0 ] && TOTAL=0
+  ticker_start "copying your data from the card"
+  clone /var "$SV" "${VX[@]}"; rc=$?
+  ticker_stop
+  [ "$rc" = 0 ] || fail "copy /var (the user's home and the system state)"
+  say "user's home copied: $(du -sh "$SV/home/armada" 2>/dev/null | cut -f1)$([ "$GAMES" = 1 ] && echo ", games included")"
   rm -rf "$TARGET/boot/efi/EFI"
   env ESP="$TARGET/boot/efi" BOOTROOT="$TARGET/boot" SYSROOT="$TARGET" ARGS_FILE="$U/lib/armada/bootimg-args" \
     "$U/libexec/armada/armada-efi-update" || fail "armada-efi-update"
@@ -259,13 +387,6 @@ finalize)
   ln -sf ../boot-efi.mount "$E/local-fs.target.wants/boot-efi.mount" || fail "enable boot-efi.mount"
   grep -q "$EU" "$E/boot-efi.mount" || fail "boot-efi.mount check"
   mkdir -p "$TARGET/boot/efi/gleipnir"; cp "$BACKUP_DIR"/sda-gpt-before-install-*.sgdisk "$TARGET/boot/efi/gleipnir/" 2>/dev/null || true
-  # Carry the card's trigger calibration over, so the internal install does not ask again on its first boot.
-  if [ -f /var/lib/gleipnir/triggers-calibrated ] && [ -f /etc/armada/input-calibration.json ]; then
-    install -D -m 0644 /etc/armada/input-calibration.json "$DEP/etc/armada/input-calibration.json" || fail "copy calibration"
-    install -D -m 0644 /var/lib/gleipnir/triggers-calibrated "$TARGET/ostree/deploy/default/var/lib/gleipnir/triggers-calibrated" \
-      || fail "copy calibration marker"
-    say "trigger calibration copied from the card"
-  else say "no trigger calibration on the card: the internal install will ask on its first boot"; fi
   sync; echo PHASE-OK ;;
 verify)
   ok=1
@@ -291,6 +412,17 @@ verify)
   [ -f "$dep/etc/systemd/system/boot-efi.mount" ] || { say "boot-efi.mount missing"; ok=0; }
   cat "$dep/etc/systemd/system/boot-efi.mount" 2>/dev/null | grep What=
   cat "$TARGET"/ostree/deploy/default/deploy/*/etc/fstab 2>/dev/null
+  if [ "$SELF" = 0 ]; then  # the internal install must not wait for the card at boot
+    mapfile -t CID < <(card_ids)
+    if [ "${#CID[@]}" -gt 0 ]; then
+      left=$(grep -rIlF -f <(printf '%s\n' "${CID[@]}") "$dep/etc" 2>/dev/null)
+      [ -z "$left" ] || { say "settings on the internal storage point at the card: $left"; ok=0; }
+    fi
+  fi
+  iref=$(ostree refs --repo="$TARGET/ostree/repo" 2>/dev/null | grep '^ostree/container/image/' | head -1)
+  tmd=$(ostree show --repo="$TARGET/ostree/repo" --print-metadata-key=ostree.manifest-digest "$iref" 2>/dev/null | tr -d "'")
+  [ -n "$tmd" ] || { say "no image with a registry digest on the internal storage"; ok=0; }
+  say "image on the internal storage: $tmd ($(ostree refs --repo="$TARGET/ostree/repo" 2>/dev/null | grep -c '^ostree/container/blob/') layers)"
   say "bootloader digests: $(digests)"
   [ "$SELF" = 1 ] || umount_target
   [ "$ok" = 1 ] && echo INSTALL-OK && echo PHASE-OK || fail "verify found problems" ;;
