@@ -108,7 +108,9 @@ RUN set -eux; \
     f=/usr/lib/os-release; \
     test -n "${GLEIPNIR_VERSION}"; sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"GleipnirOS (Armada 20261109) ${GLEIPNIR_VERSION}\"/" $f; \
     sed -i '/^VARIANT=/d;/^VARIANT_ID=/d' $f; \
-    printf 'VARIANT="GleipnirOS"\nVARIANT_ID=gleipnir\n' >> $f
+    printf 'VARIANT="GleipnirOS"\nVARIANT_ID=gleipnir\n' >> $f; \
+    if grep -q '^DEFAULT_HOSTNAME=' $f; then sed -i 's/^DEFAULT_HOSTNAME=.*/DEFAULT_HOSTNAME=gleipnir/' $f; else echo 'DEFAULT_HOSTNAME=gleipnir' >> $f; fi; \
+    grep -qx 'DEFAULT_HOSTNAME=gleipnir' $f
 # Final checks.
 RUN set -eux; \
     test "$(ls /usr/lib/systemd/system/armada-bootimg-sync.service.d/)" = "zz-gleipnir.conf"; \
