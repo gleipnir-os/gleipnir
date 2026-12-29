@@ -8,7 +8,7 @@ its logs. A reference project's code is a map, not proof.
 
 ## Gyroscope and accelerometer (Odin 3 Portal)
 
-Status (2026-12-29): the sensors work; Steam does not see them yet.
+Status (2026-12-29): the sensors work and InputPlumber already presents a Steam Deck controller; whether Steam shows motion is still to be checked.
 
 How Armada reads them:
 
@@ -19,12 +19,13 @@ How Armada reads them:
 2. InputPlumber (0.83) opens the sensors through the same node (Qualcomm SSC driver). Its log shows
    `SSC sensors opened` and `Gyro bias learned`; it turns them off and on around sleep.
 3. The Portal profile (`/usr/share/inputplumber/devices/50-ayn_odin3portal.yaml`) declares the IMU
-   source but uses `target_devices: [xbox-elite]`. The Xbox Elite target has no gyro, so the motion
-   data is dropped before it reaches Steam.
+   source and lists `target_devices: [xbox-elite]`, but that is not what runs: on the device the
+   gamepad target is `deck-uhid` ("Valve Steam Deck Controller"), which does carry motion. Check the
+   live target over D-Bus (`TargetDevices`, then each object's `DeviceType`), not the YAML.
 
 Open points:
 
-- Test a target with motion (Steam Deck), first at runtime over D-Bus, then decide on an override.
+- Check in Steam (controller test, and a game with gyro) whether motion arrives; if not, check the IMU capabilities InputPlumber reports.
 - The Portal profile uses the Odin 3 mount matrix; the Portal panel is mounted differently, so the
   axes need checking once Steam sees the gyro.
 - Accelerometer values above about 2 g are clamped (log warning).
