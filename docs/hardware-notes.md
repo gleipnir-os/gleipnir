@@ -1,0 +1,39 @@
+# Hardware notes
+
+What we learned on the device, so nobody walks the same path twice. Facts here were checked on an
+Odin 3 Portal running GleipnirOS; say so when something is only known from another project.
+
+**Rule:** before marking anything "works", "missing" or "known issue", check it on the device and in
+its logs. A reference project's code is a map, not proof.
+
+## Gyroscope and accelerometer (Odin 3 Portal)
+
+Status (2026-12-29): the sensors work; Steam does not see them yet.
+
+How Armada reads them:
+
+1. `armada-ssc` (`/usr/libexec/armada/armada-ssc`) takes `/usr/share/armada/ssc/<ARMADA_DEVICE_ID>/`
+   (for the Portal, `ayn-odin-3-portal`: sensor registry and configs captured from the device's
+   Android, see its `SOURCE` file), copies it to `/run/armada/ssc`, and starts `hexagonrpcd`
+   on `/dev/fastrpc-adsp-secure` (the only FastRPC node this kernel exposes for the ADSP).
+2. InputPlumber (0.83) opens the sensors through the same node (Qualcomm SSC driver). Its log shows
+   `SSC sensors opened` and `Gyro bias learned`; it turns them off and on around sleep.
+3. The Portal profile (`/usr/share/inputplumber/devices/50-ayn_odin3portal.yaml`) declares the IMU
+   source but uses `target_devices: [xbox-elite]`. The Xbox Elite target has no gyro, so the motion
+   data is dropped before it reaches Steam.
+
+Open points:
+
+- Test a target with motion (Steam Deck), first at runtime over D-Bus, then decide on an override.
+- The Portal profile uses the Odin 3 mount matrix; the Portal panel is mounted differently, so the
+  axes need checking once Steam sees the gyro.
+- Accelerometer values above about 2 g are clamped (log warning).
+
+Not needed for this: the `adsprpcd`/`libssc` stack used by other Linux ports of this device.
+
+## Wi-Fi and Bluetooth addresses
+
+Every Portal seen so far uses `00:03:7F:36:99:78` (Bluetooth) and `00:03:7F:78:99:36` (Wi-Fi): fixed
+values, not derived from the SoC serial number. Two devices in the same place clash. A fix exists:
+derive both from `/sys/devices/soc0/serial_number` with a udev rule (Wi-Fi interface here is
+`wlp1s0`, driver `ath12k_wifi7_pci`).
