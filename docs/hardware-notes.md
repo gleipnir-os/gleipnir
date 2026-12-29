@@ -37,3 +37,11 @@ Every Portal seen so far uses `00:03:7F:36:99:78` (Bluetooth) and `00:03:7F:78:9
 values, not derived from the SoC serial number. Two devices in the same place clash. A fix exists:
 derive both from `/sys/devices/soc0/serial_number` with a udev rule (Wi-Fi interface here is
 `wlp1s0`, driver `ath12k_wifi7_pci`).
+
+## Suspend (s2idle, kernel 7.2.6)
+
+Measured on battery over 49 h (2026-12-24 to 2026-12-26): about 15 mA on average (14–17 mA given the
+1 % gauge resolution), roughly 4 % of the battery per day. Eight suspends in a row, no failure, no
+spurious wakeup. `cxsd` (CX collapse) and `ddr` (self-refresh) cover the whole sleep; `aosd` (the
+deepest state) never ticks, which is expected with this kernel. The battery gauge recalibrates its
+full charge from time to time (7.84 → 8.18 → 8.44 Ah seen), so percentages drift a little.
